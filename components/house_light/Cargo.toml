@@ -16,11 +16,10 @@ tracing = "0.1.29"
 tokio = { version = "1.12", features = ["full"] }
 async-trait = "0.1.51"
 
-sun-times = "0.2.0"
 chrono = "0.4.19"
 sun = "0.3.1"
 
 [build-dependencies]
 prost-build = "0.14.4"
-protobuf-src = "1.1.0+21.5"
+protobuf-src = "1.1.0"
 
