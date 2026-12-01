@@ -2,7 +2,7 @@ use anyhow::Context;
 use decide_core::{run, ComponentCollection};
 use tracing_subscriber::filter::EnvFilter;
 use argh::{self,FromArgs};
-use time;
+use time::macros::format_description;
 
 #[derive(FromArgs)]
 /// running decide without argument starts the apparatus. Otherwise:
@@ -24,9 +24,8 @@ async fn main() -> anyhow::Result<()> {
         std::process::exit(0)
     };
 
-    let timer_fmt = time::format_description::parse_borrowed::<3>(
-        "[year]-[month padding:zero]-[day padding:zero] [hour]:[minute]:[second]",
-    ).expect(" Setting Timer Format ");
+    let timer_fmt = format_description!(
+        version = 3, "[year]-[month padding:zero]-[day padding:zero] [hour]:[minute]:[second]");
     let timer_offset = time::UtcOffset::current_local_offset()
         .unwrap_or_else(|_| time::UtcOffset::from_hms(-5, 0, 0).unwrap());
     let timer =
