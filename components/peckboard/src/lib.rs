@@ -115,7 +115,7 @@ impl Component for PeckboardKeys {
                             if values.iter().all(|&i| i == 0) {
                                 continue 'poll
                             } else {
-                                tracing::info!("peck-key interrupted - event {:?} registered", values);
+                                tracing::info!("peck-key interrupted - [right, center, left] values {:?}", values);
                                 let state = Self::State {
                                     peck_left: values[2] != 0,
                                     peck_center: values[1] != 0,
@@ -365,11 +365,10 @@ pub mod proto {
 
 #[derive(Error, Debug)]
 pub enum PeckError {
-    #[error("device not detected on i2c bus.")]
+    #[error("gpio device not initiated, run ~/start_peck.sh first.")]
     MissingDevice,
     #[error("could not initialize gpio device {dev:?}")]
     GpioChipError{dev:String},
-
     #[error("could not request gpio lines {lines:?} on {dev:?}")]
     GpioLineReqError{lines: Vec<u32>, dev: String},
     #[error("could not set lines {lines:?} to mode {flag:?}")]
