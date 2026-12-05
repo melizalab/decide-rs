@@ -102,8 +102,8 @@ macro_rules! impl_components {
 
                         // Generic method for emitting state change from within thread
                         async fn send_state(
-                            state: &Self::State,
-                            sender: &mpsc::Sender<Any>
+                            _state: &Self::State,
+                            _sender: &mpsc::Sender<Any>
                         ) {}
 
                         async fn shutdown(&mut self) {}

@@ -30,14 +30,12 @@ Logging level defaults to INFO, but can be overwritten with `export DECIDE_LOG="
 
 ## running tests
 
-Just run `cargo test` (or `cargo test -p <crate>`) as normal — no external
-setup required.
+The lights integration tests start their own controller. Enable `dummy-mode` to
+run the workspace tests without apparatus hardware:
 
-`components/lights` is currently the only crate with integration tests.
-Its test suite spins up its own `decide-core` instance in-process (on a
-dedicated thread with its own Tokio runtime, so it stays alive for the
-whole test binary) bound to the standard ZMQ endpoints
-(`tcp://127.0.0.1:7897`/`7898`). Because of that, **do not** have a
-separate `cargo run`/`decide-core` instance running at the same time you
-run its tests — it will fight over the same ports and the tests will fail
-or hang.
+```bash
+cargo test --workspace --features decide-core/dummy-mode
+```
+
+The integration tests use the controller's localhost ports (7897 and 7898).
+Stop any other controller using those ports before running the tests.
