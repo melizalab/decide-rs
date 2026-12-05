@@ -8,34 +8,34 @@ use futures::{Stream, StreamExt};
 use lights::Lights;
 use prost::Message;
 use prost_types::Any;
+use sha3::{Digest, Sha3_256};
+use std::time::Duration;
 use tmq::{request, subscribe, Context, Multipart};
-use tokio::test;
+use tokio::{runtime::Runtime, test, time::timeout};
 #[macro_use]
 extern crate tracing;
 use rstest::*;
 
-struct Decide;
-
-impl Drop for Decide {
-    fn drop(&mut self) {
-        panic!("darn");
-    }
-}
+const CONFIG: &[u8] = include_bytes!("components.yml");
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
+const PUBLICATION_TIMEOUT: Duration = Duration::from_secs(5);
+const SUBSCRIPTION_RETRY: Duration = Duration::from_millis(100);
 
 #[fixture]
 #[once]
-fn decide() -> Decide {
-    tokio::spawn(async {
-        let config = "
-            house-lights:
-              driver: Lights
-              config:
-                pin: 4";
-        let (components, state_stream) = ComponentCollection::from_reader(config.as_bytes())?;
-        let res = run::launch_decide(components, state_stream)?;
-        res.await
+fn decide() -> Runtime {
+    // The shared server must outlive each test's Tokio runtime.
+    let runtime = Runtime::new().expect("create lights server runtime");
+    let server = {
+        let _guard = runtime.enter();
+        let (components, state_stream) =
+            ComponentCollection::from_reader(CONFIG).expect("load lights fixture");
+        run::launch_decide(components, state_stream).expect("launch lights server")
+    };
+    runtime.spawn(async {
+        server.await.expect("lights server failed");
     });
-    return Decide;
+    runtime
 }
 
 async fn send_request(message: Request) -> anyhow::Result<reply::Result> {
@@ -46,9 +46,9 @@ async fn send_request(message: Request) -> anyhow::Result<reply::Result> {
 
     let message = Multipart::from(message);
     trace!("trying to send message");
-    let reply_sock = req_sock.send(message).await?;
+    let reply_sock = timeout(REQUEST_TIMEOUT, req_sock.send(message)).await??;
     trace!("sent message");
-    let (multipart, _req) = reply_sock.recv().await?;
+    let (multipart, _req) = timeout(REQUEST_TIMEOUT, reply_sock.recv()).await??;
     trace!("received reply");
     let reply = Reply::from(multipart);
     println!("{:?}", reply);
@@ -72,9 +72,7 @@ fn pub_stream(topic: &[u8]) -> anyhow::Result<impl Stream<Item = Pub>> {
 macro_rules! lock {
     () => {{
         let config = Config {
-            identifier: String::from(
-                "39c12c22af89685008eb9725a40b94089dfa36d27cfc0cdb912629c6ff2de50e",
-            ),
+            identifier: format!("{:x}", Sha3_256::digest(CONFIG)),
         };
         let request = Request {
             request_type: RequestType::General(GeneralRequest::RequestLock),
@@ -100,7 +98,7 @@ macro_rules! unlock {
 
 #[rstest]
 #[test]
-async fn locking_behavior(decide: &Decide) -> anyhow::Result<()> {
+async fn locking_behavior(#[from(decide)] _decide: &Runtime) -> anyhow::Result<()> {
     let result = lock!();
     assert_eq!(result, reply::Result::Ok(()));
     let result = lock!();
@@ -118,7 +116,7 @@ async fn locking_behavior(decide: &Decide) -> anyhow::Result<()> {
 
 #[rstest]
 #[test]
-async fn parameters(decide: &Decide) {
+async fn parameters(#[from(decide)] _decide: &Runtime) {
     let params = Any {
         type_url: String::from(Lights::PARAMS_TYPE_URL),
         value: lights::proto::Params { blink: false }.encode_to_vec(),
@@ -128,14 +126,14 @@ async fn parameters(decide: &Decide) {
     };
     let request = Request {
         request_type: RequestType::Component(ComponentRequest::SetParameters),
-        component: Some(ComponentName(String::from("house-lights"))),
+        component: Some(ComponentName(String::from("lights"))),
         body: params_message.encode_to_vec(),
     };
     let result = send_request(request).await.unwrap();
     assert_eq!(result, reply::Result::Ok(()));
     let request = Request {
         request_type: RequestType::Component(ComponentRequest::GetParameters),
-        component: Some(ComponentName::from("house-lights")),
+        component: Some(ComponentName::from("lights")),
         body: vec![],
     };
     let result = send_request(request).await.unwrap();
@@ -144,7 +142,7 @@ async fn parameters(decide: &Decide) {
 
 #[rstest]
 #[test]
-async fn state(decide: &Decide) {
+async fn state(#[from(decide)] _decide: &Runtime) {
     let state = Any {
         type_url: String::from(Lights::STATE_TYPE_URL),
         value: lights::proto::State { on: true }.encode_to_vec(),
@@ -154,15 +152,21 @@ async fn state(decide: &Decide) {
     };
     let request = Request {
         request_type: RequestType::Component(ComponentRequest::ChangeState),
-        component: Some(ComponentName::from("house-lights")),
+        component: Some(ComponentName::from("lights")),
         body: state_message.encode_to_vec(),
     };
-    // the subscriber must be initialized before the state change is
-    // sent because the publish socket doesn't buffer messages
-    let mut state_stream = pub_stream(b"state/house-lights").unwrap();
-    let result = send_request(request).await.unwrap();
-    assert_eq!(result, reply::Result::Ok(()));
-    trace!("waiting for pub");
-    let state_update = state_stream.next().await.unwrap();
+    let mut state_stream = pub_stream(b"state/lights").unwrap();
+    // ZeroMQ can drop updates while the subscriber handshake is in flight.
+    let state_update = timeout(PUBLICATION_TIMEOUT, async {
+        loop {
+            let result = send_request(request.clone()).await.unwrap();
+            assert_eq!(result, reply::Result::Ok(()));
+            if let Ok(update) = timeout(SUBSCRIPTION_RETRY, state_stream.next()).await {
+                break update.expect("lights state stream ended");
+            }
+        }
+    })
+    .await
+    .expect("no lights state publication before the deadline");
     assert_eq!(state_update.state.unwrap(), state);
 }

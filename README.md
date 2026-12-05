@@ -30,11 +30,12 @@ Logging level defaults to INFO, but can be overwritten with `export DECIDE_LOG="
 
 ## running tests
 
-The tests require a running instance of `decide`, otherwise they will hang.
+The lights integration tests start their own controller. Enable `dummy-mode` to
+run the workspace tests without apparatus hardware:
+
 ```bash
-mkdir -p ~/.config/decide/
-ln -s components/lights/tests/components.yml ~/.config/decide/
-cargo run &
-cargo test
-kill $(jobs -l -p)
+cargo test --workspace --features decide-core/dummy-mode
 ```
+
+The integration tests use the controller's localhost ports (7897 and 7898).
+Stop any other controller using those ports before running the tests.
