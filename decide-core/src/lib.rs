@@ -21,7 +21,7 @@ use decide_protocol::{
     Request, RequestType, Result,
 };
 use directories::ProjectDirs;
-use futures::{stream, Stream, StreamExt};
+use futures::{future, stream, Stream, StreamExt};
 use prost::Message;
 use prost_types::Any;
 use prost_types::Timestamp;
@@ -30,10 +30,14 @@ use serde_value::Value;
 use sha3::{digest::Update, Digest, Sha3_256};
 use std::convert::TryFrom;
 use std::time::{SystemTime, UNIX_EPOCH};
-use std::collections::HashMap;
+use std::{collections::HashMap, time::Duration};
 use std::{fs::File, io::Read};
 use tmq::Multipart;
-use tokio::sync::{mpsc, oneshot};
+use tokio::{
+    sync::{mpsc, oneshot},
+    task::JoinHandle,
+    time::timeout,
+};
 use tokio_stream::wrappers::ReceiverStream;
 #[macro_use]
 extern crate tracing;
@@ -44,11 +48,21 @@ use components::ComponentKind;
 
 pub mod run;
 
+/// How long each component has to finish shutting down before its worker is aborted.
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
+
 type RequestBundle = ((ComponentRequest, Vec<u8>), oneshot::Sender<proto::Reply>);
+
+/// The task that owns a component and the channel used to send it requests.
+#[derive(Debug)]
+struct ComponentWorker {
+    requests: mpsc::Sender<RequestBundle>,
+    task: JoinHandle<()>,
+}
 
 #[derive(Debug)]
 pub struct ComponentCollection {
-    components: HashMap<ComponentName, mpsc::Sender<RequestBundle>>,
+    components: HashMap<ComponentName, ComponentWorker>,
     locked: bool,
     config_id: String,
 }
@@ -101,17 +115,23 @@ impl ComponentCollection {
                     ComponentKind::from_name(&item.driver[..], item.config, state_tx)
                         .with_context(|| format!("failed to initialize {:?}", name))?;
                 let name_ = name.clone();
-                tokio::spawn(async move {
+                // The worker serves requests until its channel closes, then shuts the
+                // component down.
+                let task = tokio::spawn(async move {
                     component.init(config).await;
                     debug!("initializing {:?}", name_);
                     while let Some(((request_type, payload), reply_tx)) = request_rx.recv().await {
                         let reply = execute(&mut component, request_type, payload).await;
-                        reply_tx
-                            .send(reply.into())
-                            .expect("controller dropped a oneshot receiver");
+                        let _ = reply_tx.send(reply.into());
                     }
+                    debug!("shutting down {:?}", name_);
+                    component.shutdown().await;
                 });
-                Ok(((name.clone(), request_tx), (name, state_rx.into())))
+                let worker = ComponentWorker {
+                    requests: request_tx,
+                    task,
+                };
+                Ok(((name.clone(), worker), (name, state_rx.into())))
             })
             .collect::<anyhow::Result<Vec<_>>>()?
             .into_iter()
@@ -167,15 +187,18 @@ impl ComponentCollection {
         mut request: Request,
     ) -> Result<proto::Reply> {
         let component_name = request.component.take().unwrap();
-        let component_tx = self
+        let worker = self
             .components
-            .get_mut(&component_name)
-            .ok_or(ClientError::UnknownComponent(component_name))?;
+            .get(&component_name)
+            .ok_or_else(|| ClientError::UnknownComponent(component_name.clone()))?;
         let (reply_tx, reply_rx) = oneshot::channel();
-        component_tx
+        worker
+            .requests
             .send(((request_type, request.body), reply_tx))
             .await
-            .expect("could not talk over mpsc");
+            .map_err(|_| ControllerError::ComponentUnavailable {
+                component: component_name,
+            })?;
         Ok(reply_rx.await.map_err(ControllerError::from)?)
     }
 
@@ -197,6 +220,37 @@ impl ComponentCollection {
     fn release_lock(&mut self) -> Result<proto::reply::Result> {
         self.locked = false;
         Ok(proto::reply::Result::Ok(()))
+    }
+
+    /// Shuts down every component and waits for its worker to finish.
+    ///
+    /// Each worker finishes any requests already queued, then calls the component's
+    /// `shutdown`. A worker that does not finish within `SHUTDOWN_TIMEOUT` is aborted.
+    /// Components are shut down concurrently. The collection is empty afterward.
+    pub async fn shutdown(&mut self) -> anyhow::Result<()> {
+        let results = future::join_all(self.components.drain().map(|(name, worker)| async move {
+            let ComponentWorker { requests, mut task } = worker;
+            drop(requests);
+            let Ok(joined) = timeout(SHUTDOWN_TIMEOUT, &mut task).await else {
+                task.abort();
+                return Err(ControllerError::ShutdownTimeout { component: name });
+            };
+            joined.map_err(|source| ControllerError::ComponentShutdownFailed {
+                component: name,
+                source,
+            })
+        }))
+        .await;
+        let failed: Vec<_> = results.into_iter().filter_map(|r| r.err()).collect();
+        for error in &failed {
+            error!(%error, "component shutdown failed");
+        }
+        anyhow::ensure!(
+            failed.is_empty(),
+            "{} component(s) failed to shut down",
+            failed.len()
+        );
+        Ok(())
     }
 }
 

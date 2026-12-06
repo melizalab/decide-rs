@@ -1,5 +1,7 @@
 use anyhow::Context;
-use decide_core::{run, ComponentCollection};
+use decide_core::{run, run::CancellationToken, ComponentCollection};
+use tokio::signal::unix::{signal, Signal, SignalKind};
+use tracing::{error, info};
 use tracing_subscriber::filter::EnvFilter;
 use argh::{self,FromArgs};
 use time::macros::format_description;
@@ -44,8 +46,28 @@ async fn main() -> anyhow::Result<()> {
         // sets this to be the default, global collector for this application.
         .init();
 
+    let shutdown = CancellationToken::new();
+    let sigint = signal(SignalKind::interrupt()).context("could not handle SIGINT")?;
+    let sigterm = signal(SignalKind::terminate()).context("could not handle SIGTERM")?;
+    tokio::spawn(shut_down_on_signal(sigint, sigterm, shutdown.clone()));
     let (components, state_stream) =
         ComponentCollection::new().context("could not initialize controller")?;
-    let res = run::launch_decide(components, state_stream)?;
-    res.await
+    run::launch_decide(components, state_stream, shutdown).await
+}
+
+/// Cancels `shutdown` on the first SIGINT or SIGTERM. A second signal exits
+/// immediately, in case a component hangs while shutting down.
+async fn shut_down_on_signal(mut sigint: Signal, mut sigterm: Signal, shutdown: CancellationToken) {
+    let name = tokio::select! {
+        _ = sigint.recv() => "SIGINT",
+        _ = sigterm.recv() => "SIGTERM",
+    };
+    info!("received {}, shutting down", name);
+    shutdown.cancel();
+    let name = tokio::select! {
+        _ = sigint.recv() => "SIGINT",
+        _ = sigterm.recv() => "SIGTERM",
+    };
+    error!("received {} during shutdown, exiting immediately", name);
+    std::process::exit(1);
 }

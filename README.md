@@ -15,6 +15,8 @@ The source for the controller is organized into several modular crates so that i
 Since this workspace only contains a single binary crate, `decide-core`, you can use `cargo build` and `cargo run` as normal. If you want to set feature flags (e.g. `dummy-mode`, see [decide-core/src/lib.rs] for details), you can pass them from the command line, like
 `cargo run --features dummy-mode`.
 
+Stop the controller with Ctrl-C or SIGTERM (e.g., `systemctl stop`). It stops accepting requests, shuts down each component, and exits. A second signal exits immediately without waiting for components.
+
 To compile for a specific architecture (Beaglebone Black, in our case), use `cross` (requires `docker` or `podman`):
 ```bash
 cargo install cross

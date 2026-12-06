@@ -1,4 +1,4 @@
-use decide_core::{run, ComponentCollection};
+use decide_core::{run, run::CancellationToken, ComponentCollection};
 use decide_protocol::{
     proto::{reply, ComponentParams, Config, Pub, Reply, StateChange},
     Component, ComponentName, ComponentRequest, GeneralRequest, Request, RequestType, PUB_ENDPOINT,
@@ -30,7 +30,7 @@ fn decide() -> Runtime {
         let _guard = runtime.enter();
         let (components, state_stream) =
             ComponentCollection::from_reader(CONFIG).expect("load lights fixture");
-        run::launch_decide(components, state_stream).expect("launch lights server")
+        run::launch_decide(components, state_stream, CancellationToken::new())
     };
     runtime.spawn(async {
         server.await.expect("lights server failed");
