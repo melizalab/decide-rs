@@ -58,14 +58,14 @@ pub enum ComponentRequest {
     ResetState = 0x02,
     SetParameters = 0x10,
     GetParameters = 0x11,
-    ComponentShutdown = 0x12,
+    // 0x12 is reserved: formerly ComponentShutdown.
 }
 
 #[derive(Debug, Clone, Copy, ToPrimitive, FromPrimitive, PartialEq)]
 pub enum GeneralRequest {
     RequestLock = 0x20,
     ReleaseLock = 0x21,
-    Shutdown = 0x22,
+    // 0x22 is reserved: formerly Shutdown.
 }
 
 impl From<proto::reply::Result> for proto::Reply {
@@ -187,5 +187,17 @@ mod tests {
         };
         let multipart = Multipart::from(req.clone());
         assert_eq!(req, Request::try_from(multipart).unwrap());
+    }
+
+    #[test]
+    fn reserved_request_types_are_rejected() {
+        for code in [0x12, 0x22] {
+            match RequestType::try_from(code) {
+                Err(DecideError::Client {
+                    source: ClientError::InvalidRequestType(n),
+                }) => assert_eq!(n, code),
+                other => panic!("request type {:#04x} decoded as {:?}", code, other),
+            }
+        }
     }
 }

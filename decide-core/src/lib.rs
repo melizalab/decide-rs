@@ -21,7 +21,7 @@ use decide_protocol::{
     Request, RequestType, Result,
 };
 use directories::ProjectDirs;
-use futures::{future, stream, FutureExt, Stream, StreamExt};
+use futures::{stream, Stream, StreamExt};
 use prost::Message;
 use prost_types::Any;
 use prost_types::Timestamp;
@@ -30,13 +30,10 @@ use serde_value::Value;
 use sha3::{digest::Update, Digest, Sha3_256};
 use std::convert::TryFrom;
 use std::time::{SystemTime, UNIX_EPOCH};
-use std::{collections::HashMap, time::Duration};
+use std::collections::HashMap;
 use std::{fs::File, io::Read};
 use tmq::Multipart;
-use tokio::{
-    sync::{mpsc, oneshot},
-    time::timeout,
-};
+use tokio::sync::{mpsc, oneshot};
 use tokio_stream::wrappers::ReceiverStream;
 #[macro_use]
 extern crate tracing;
@@ -46,8 +43,6 @@ mod components;
 use components::ComponentKind;
 
 pub mod run;
-
-static SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 
 type RequestBundle = ((ComponentRequest, Vec<u8>), oneshot::Sender<proto::Reply>);
 
@@ -114,9 +109,6 @@ impl ComponentCollection {
                         reply_tx
                             .send(reply.into())
                             .expect("controller dropped a oneshot receiver");
-                        if request_type == ComponentShutdown {
-                            break;
-                        }
                     }
                 });
                 Ok(((name.clone(), request_tx), (name, state_rx.into())))
@@ -165,7 +157,6 @@ impl ComponentCollection {
                 self.request_lock(proto::Config::decode(&*payload).map_err(ClientError::from)?)?
             }
             ReleaseLock => self.release_lock()?,
-            Shutdown => self.shutdown().await?,
         }
         .into())
     }
@@ -207,21 +198,6 @@ impl ComponentCollection {
         self.locked = false;
         Ok(proto::reply::Result::Ok(()))
     }
-
-    async fn shutdown(&mut self) -> Result<proto::reply::Result> {
-        future::join_all(self.components.iter().map(|(name, component_tx)| {
-            let (reply_tx, _reply_rx) = oneshot::channel();
-
-            let name = name.clone();
-            timeout(
-                SHUTDOWN_TIMEOUT,
-                component_tx.send(((ComponentShutdown, Vec::new()), reply_tx)),
-            )
-            .map(|r| r.map_err(|_| ControllerError::ShutdownTimeout { component: name }))
-        }))
-        .await;
-        Ok(proto::reply::Result::Ok(()))
-    }
 }
 
 async fn execute(
@@ -252,10 +228,6 @@ async fn execute(
         GetParameters => {
             let params = component.get_encoded_parameters();
             proto::reply::Result::Params(params)
-        }
-        ComponentShutdown => {
-            component.shutdown().await;
-            proto::reply::Result::Ok(())
         }
     }
     .into())

@@ -108,9 +108,9 @@ request body. The request body should be a `ComponentParams` protocol buffer.
 Requests that the controller reply with the parameters of the component specified in frame 4. The
 request body should be empty.
 
-#### Shutdown component (0x12)
+#### Reserved (0x12)
 
-Currently not fully implemented.
+Formerly "Shutdown component". This code must not be reused. The controller replies with an error.
 
 #### Lock controller (0x20)
 
@@ -121,10 +121,9 @@ granted. Otherwise, the controller will reply with an error. Note that experimen
 
 Unlock the controller. The request body should be empty.
 
-#### Shutdown (0x22)
+#### Reserved (0x22)
 
-Shutdown the controller. The request body should be empty. The controller will shut down immediately
-without replying.
+Formerly "Shutdown". This code must not be reused. The controller replies with an error. Clients cannot stop the controller; it is started and stopped by the host, for example through its service manager.
 
 ### REP messages
 
