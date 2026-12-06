@@ -21,6 +21,15 @@ cargo install cross
 cross build --target armv7-unknown-linux-gnueabihf --release
 ```
 
+CI also cross-builds `decide-core` for every push and pull request, and keeps the binary for 30 days as an artifact named after the commit. To download it, find the run and use the GitHub CLI:
+
+```bash
+gh run list -R melizalab/decide-rs --branch <branch>
+gh run download <run-id> -R melizalab/decide-rs --pattern 'decide-core-*'
+```
+
+The artifact contains a tarball with the binary. `decide-core -v` prints the commit it was built from as `git_sha`.
+
 ## logging
 Logging level defaults to INFO, but can be overwritten with `export DECIDE_LOG="value"`
 

@@ -65,6 +65,10 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+        with:
+          # For pull requests, build the pushed commit rather than GitHub's temporary
+          # merge commit, so the binary reports a commit that exists in the history.
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -74,3 +78,22 @@ jobs:
           tool: cross
       - name: Build decide-core for the BeagleBone
         run: cross build --locked --release --target armv7-unknown-linux-gnueabihf -p decide-core
+      - name: Package the binary
+        run: |
+          sha=$(git rev-parse HEAD)
+          binary=target/armv7-unknown-linux-gnueabihf/release/decide-core
+          # `decide-core -v` reports the commit; make sure it was recorded.
+          if ! grep -q "$sha" "$binary"; then
+            echo "::error::decide-core does not contain commit $sha"
+            exit 1
+          fi
+          name="decide-core-${sha:0:7}-armv7-unknown-linux-gnueabihf"
+          echo "ARTIFACT=$name" >> "$GITHUB_ENV"
+          # A tarball keeps the executable bit, which artifact zips drop.
+          tar czf "$name.tar.gz" -C "$(dirname "$binary")" decide-core
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ARTIFACT }}
+          path: ${{ env.ARTIFACT }}.tar.gz
+          retention-days: 30
+          if-no-files-found: error
