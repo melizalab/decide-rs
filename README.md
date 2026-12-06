@@ -1,10 +1,13 @@
 # decide
 
-This workspace contains crates for the behavioral experiment framework `decide`.
+`decide` is an event-driven framework for running behavioral experiments on low-cost, single-board computers like the Beaglebone Black. These computers can directly interface with hardware components using digital input/output lines, I2C and SPI buses, USB, etc. This repository is a Rust workspace with crates that implement the `controller`, which acts as a broker for clients to interact with the hardware components. Clients can send requests to change the state of components (e.g., to turn on a light, play an acoustic stimulus, or activate a feeder) and can subscribe to be notified of changes in component state, which can include the results of requests as well as events produced by the subject (e.g., by pecking a key).
 
 ## contents
-- `decide-protocol`: protobuf definitions, error types, the `Component` trait, and trait implementations for transforming between `tmq::Multipart` messages and the types used internally
+
+The source for the controller is organized into several modular crates so that it can be extended to work with different kinds of components and configurations.
+
 - `decide-core`: the main logic for initializing components and routing messages between clients and components
+- `decide-protocol`: defines how clients communicate with the controller using zeromq sockets. Contains protobuf definitions, error types, the `Component` trait, and trait implementations for transforming between `tmq::Multipart` messages and the types used internally
 - `components/*`: crates with a type that implements `decide_protocol::Component`
 
 ## building and running
