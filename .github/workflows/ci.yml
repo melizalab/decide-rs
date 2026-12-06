@@ -1,0 +1,76 @@
+name: CI
+
+on:
+  push:
+    branches: [dev, main]
+  pull_request:
+    branches: [dev, main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # The vendored ZeroMQ CMakeLists.txt predates CMake 3.5, which CMake 4 rejects.
+  CMAKE_POLICY_VERSION_MINIMUM: "3.5"
+
+jobs:
+  test:
+    name: Test (dummy-mode)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends \
+            cmake pkg-config libasound2-dev libsndfile1-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --locked --workspace --all-targets --features decide-core/dummy-mode
+      - name: Test
+        # The lights integration tests start a controller on localhost ports 7897 and 7898.
+        run: cargo test --locked --workspace --features decide-core/dummy-mode
+
+  lint:
+    name: Format and clippy (report only)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends \
+            cmake pkg-config libasound2-dev libsndfile1-dev
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      # Report-only until the existing code is cleaned up; remove continue-on-error to enforce.
+      - name: rustfmt
+        continue-on-error: true
+        run: cargo fmt --all --check
+      - name: clippy
+        continue-on-error: true
+        run: cargo clippy --locked --workspace --all-targets --features decide-core/dummy-mode
+
+  cross:
+    name: Cross build (armv7)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: armv7
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cross
+      - name: Build decide-core for the BeagleBone
+        run: cross build --locked --release --target armv7-unknown-linux-gnueabihf -p decide-core
