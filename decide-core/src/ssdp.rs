@@ -44,7 +44,7 @@ impl Interface {
         let described = name.map_or("a non-loopback interface".into(), |n| format!("{:?}", n));
         let (ifname, addr) = nix::ifaddrs::getifaddrs()?
             .filter_map(|ifaddr| {
-                let addr = Ipv4Addr::from(ifaddr.address?.as_sockaddr_in()?.ip());
+                let addr = ifaddr.address?.as_sockaddr_in()?.ip();
                 let wanted = match name {
                     Some(name) => ifaddr.interface_name == name,
                     None => !addr.is_loopback() && !addr.is_link_local(),
@@ -117,7 +117,10 @@ impl Advertiser {
             warn!("could not send ssdp:byebye: notifier task failed");
             return;
         };
-        match sock.send_to(&byebye_message(&self.interface.usn()), SSDP_ADDR).await {
+        match sock
+            .send_to(&byebye_message(&self.interface.usn()), SSDP_ADDR)
+            .await
+        {
             Ok(_) => info!("sent ssdp:byebye"),
             Err(error) => warn!("could not send ssdp:byebye: {}", error),
         }
@@ -220,9 +223,7 @@ fn is_search(data: &[u8]) -> bool {
 fn search_reply(usn: &str) -> Vec<u8> {
     format!(
         "HTTP/1.1 200 OK\r\nST: {}\r\nUSN: {}\r\nCache-Control: max-age={}\r\n\r\n",
-        SERVICE_TYPE,
-        usn,
-        MAX_AGE,
+        SERVICE_TYPE, usn, MAX_AGE,
     )
     .into_bytes()
 }
@@ -241,9 +242,7 @@ fn alive_message(usn: &str) -> Vec<u8> {
 fn byebye_message(usn: &str) -> Vec<u8> {
     format!(
         "NOTIFY * HTTP/1.1\r\nHost: {}\r\nNT: {}\r\nNTS: ssdp:byebye\r\nUSN: {}\r\n\r\n",
-        SSDP_ADDR,
-        SERVICE_TYPE,
-        usn,
+        SSDP_ADDR, SERVICE_TYPE, usn,
     )
     .into_bytes()
 }
@@ -270,8 +269,12 @@ mod tests {
     fn ignores_other_messages() {
         assert!(!is_search(&search("\"ssdp:discover\"", "upnp:rootdevice")));
         assert!(!is_search(&search("ssdp:discover", "meliza.org:decide")));
-        assert!(!is_search(b"M-SEARCH * HTTP/1.1\r\nST: meliza.org:decide\r\n\r\n"));
-        assert!(!is_search(b"NOTIFY * HTTP/1.1\r\nNT: meliza.org:decide\r\n\r\n"));
+        assert!(!is_search(
+            b"M-SEARCH * HTTP/1.1\r\nST: meliza.org:decide\r\n\r\n"
+        ));
+        assert!(!is_search(
+            b"NOTIFY * HTTP/1.1\r\nNT: meliza.org:decide\r\n\r\n"
+        ));
         assert!(!is_search(b"M-SEARCH * HTTP/1.1\r\nMAN: \"ssdp:discover\""));
         assert!(!is_search(b"not http"));
     }
