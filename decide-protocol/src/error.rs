@@ -74,6 +74,14 @@ pub enum ControllerError {
     ConfigDeserializationError { source: DeserializerError },
     #[error("unrecognized component driver name `{0}`")]
     UnknownDriver(String),
+    #[error("component {component:?} is no longer accepting requests")]
+    ComponentUnavailable { component: ComponentName },
+    #[error("component {component:?} worker failed during shutdown")]
+    ComponentShutdownFailed {
+        component: ComponentName,
+        #[source]
+        source: tokio::task::JoinError,
+    },
     #[error("component {component:?} failed to shutdown before timeout period")]
     ShutdownTimeout { component: ComponentName },
 }
