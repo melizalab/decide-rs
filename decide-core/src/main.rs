@@ -1,7 +1,7 @@
 use anyhow::Context;
-use decide_core::{run, run::CancellationToken, ComponentCollection};
+use decide_core::{run, run::CancellationToken, ssdp, ComponentCollection};
 use tokio::signal::unix::{signal, Signal, SignalKind};
-use tracing::{error, info};
+use tracing::{error, info, warn};
 use tracing_subscriber::filter::EnvFilter;
 use argh::{self,FromArgs};
 use time::macros::format_description;
@@ -14,7 +14,14 @@ struct CliArgs {
     version: bool,
     /// change verbosity of log messages: trace, debug, or info
     #[argh(option)]
-    log_level: Option<String>
+    log_level: Option<String>,
+    /// advertise the controller on the local network with SSDP
+    #[argh(switch)]
+    ssdp: bool,
+    /// network interface to advertise on (implies --ssdp; default: the first
+    /// non-loopback interface)
+    #[argh(option)]
+    ssdp_interface: Option<String>,
 }
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 10)]
@@ -34,7 +41,7 @@ async fn main() -> anyhow::Result<()> {
         tracing_subscriber::fmt::time::OffsetTime::new(timer_offset, timer_fmt);
     let filter = EnvFilter::try_from_env("DECIDE_LOG")
         .or_else(|_| EnvFilter::try_new(
-            args.log_level.unwrap_or("info".to_string())))
+            args.log_level.clone().unwrap_or_else(|| "info".to_string())))
         .unwrap();
 
     tracing_subscriber::fmt()
@@ -52,7 +59,24 @@ async fn main() -> anyhow::Result<()> {
     tokio::spawn(shut_down_on_signal(sigint, sigterm, shutdown.clone()));
     let (components, state_stream) =
         ComponentCollection::new().context("could not initialize controller")?;
-    run::launch_decide(components, state_stream, shutdown).await
+    let advertiser = if args.ssdp || args.ssdp_interface.is_some() {
+        let interface = ssdp::Interface::find(args.ssdp_interface.as_deref())
+            .context("could not choose an interface for SSDP")?;
+        Some(ssdp::Advertiser::start(interface).context("could not start SSDP")?)
+    } else {
+        None
+    };
+    let result = run::launch_decide(components, state_stream, shutdown).await;
+    if let Some(advertiser) = advertiser {
+        if result.is_ok() {
+            advertiser.say_goodbye().await;
+        } else {
+            // Without ssdp:byebye, monitors see the advertisement expire and can
+            // report that the controller failed.
+            warn!("not sending ssdp:byebye because the controller failed");
+        }
+    }
+    result
 }
 
 /// Cancels `shutdown` on the first SIGINT or SIGTERM. A second signal exits

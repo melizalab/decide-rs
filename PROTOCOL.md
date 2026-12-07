@@ -54,6 +54,25 @@ Current temporary ports:
 - request port 7897
 - publish port 7898
 
+### Discovery
+
+A `controller` may announce itself with the [Simple Service Discovery
+Protocol](https://datatracker.ietf.org/doc/html/draft-cai-ssdp-v1-03) (SSDP), so
+that `clients` and monitors can find it without a fixed list of addresses. The
+`controller` uses the service type `meliza.org:decide` and the unique service
+name `uuid:<MAC address of its network interface>`. Clients connect to the
+request and publish ports on the address the announcement came from.
+
+- The `controller` multicasts `ssdp:alive` notifications to
+  239.255.255.250:1900 at regular intervals. The `Cache-Control: max-age` header
+  is more than twice the interval, so one lost notification does not make the
+  `controller` appear to have stopped.
+- It answers `M-SEARCH` requests with `MAN: "ssdp:discover"` and `ST:
+  meliza.org:decide` or `ST: ssdp:all` with a unicast `HTTP/1.1 200 OK`.
+- When it shuts down cleanly, it multicasts `ssdp:byebye`. When it fails, it
+  sends nothing. Its announcement then expires, and monitors should treat the
+  `controller` as failed.
+
 ### PUB channel
 
 PUB messages are sent asynchronously and do not require a response. In zeromq, PUB messages have *topics*, and subscribers can specify which messages to receive based on `topic`. In this protocol, messages are given the following PUB topics:
