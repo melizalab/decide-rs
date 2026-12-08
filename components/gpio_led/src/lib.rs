@@ -1,9 +1,7 @@
 use async_trait::async_trait;
-use decide_protocol::{error::DecideError,
+use decide_protocol::{StateSender, error::DecideError,
                       Component};
 use gpio_cdev::{Chip, LineRequestFlags};
-use prost::Message;
-use prost_types::Any;
 use serde::Deserialize;
 use thiserror::Error;
 
@@ -16,7 +14,7 @@ pub struct MonoLed {
     led_state: Arc<Mutex<LedColor>>,
     blink: Arc<AtomicBool>,
     blink_duration: Arc<AtomicU64>,
-    state_sender: Sender<Any>,
+    state_sender: StateSender,
     shutdown: Option<Sender<bool>>
 }
 pub struct RGBLed {
@@ -24,7 +22,7 @@ pub struct RGBLed {
     led_state: Arc<Mutex<LedColor>>,
     blink: Arc<AtomicBool>,
     blink_duration: Arc<AtomicU64>,
-    state_sender: Sender<Any>,
+    state_sender: StateSender,
     shutdown: Option<Sender<bool>>}
 
 #[derive(Deserialize)]
@@ -50,7 +48,7 @@ impl Component for MonoLed {
     const STATE_TYPE_URL: &'static str = "type.googleapis.com/LedState";
     const PARAMS_TYPE_URL: &'static str =  "type.googleapis.com/LedParams";
 
-    fn new(_config: Self::Config, sender: Sender<Any>) -> Self {
+    fn new(_config: Self::Config, sender: StateSender) -> Self {
         MonoLed {
             switch: Arc::new(AtomicBool::new(false)),
             led_state: Arc::new(Mutex::new(LedColor::Off)),
@@ -119,7 +117,7 @@ impl Component for MonoLed {
                                 state: new_color.to_str(),
                                 blink: false
                             };
-                            Self::send_state(&new_state, &sender).await;
+                            Self::send_state(&new_state, &sender);
                             switch.store(false, Ordering::Release);
                         }
                         true => {
@@ -129,7 +127,7 @@ impl Component for MonoLed {
                             Self::send_state(&Self::State{
                                 state: new_color.to_str(),
                                 blink: true,
-                            }, &sender).await;
+                            }, &sender);
 
                             while Instant::now().duration_since(timer) < Duration::from_millis(blink_dur) {
                                 handle.set_value(alt_color.mono_as_value())
@@ -154,7 +152,7 @@ impl Component for MonoLed {
                             Self::send_state(&Self::State{
                                 state: LedColor::Off.to_str(),
                                 blink: false,
-                            }, &sender).await;
+                            }, &sender);
                             switch.store(false, Ordering::Release);
                         }
                     }
@@ -197,15 +195,6 @@ impl Component for MonoLed {
         }
     }
 
-    async fn send_state(state: &Self::State, sender: &Sender<Any>) {
-        sender.send(Any {
-            type_url: String::from(Self::STATE_TYPE_URL),
-            value: state.encode_to_vec(),
-        }).await.map_err(|_e| DecideError::Component {
-            source: LedError::SendError.into() 
-        }).unwrap();
-    }
-
     async fn shutdown(&mut self) {
         let shutdown_tx = self.shutdown.take().unwrap();
         drop(shutdown_tx);
@@ -220,7 +209,7 @@ impl Component for RGBLed {
     const STATE_TYPE_URL: &'static str = "type.googleapis.com/LedState";
     const PARAMS_TYPE_URL: &'static str =  "type.googleapis.com/LedParams";
 
-    fn new(_config: Self::Config, sender: Sender<Any>) -> Self {
+    fn new(_config: Self::Config, sender: StateSender) -> Self {
         RGBLed {
             switch: Arc::new(AtomicBool::new(false)),
             led_state: Arc::new(Mutex::new(LedColor::Off)),
@@ -289,7 +278,7 @@ impl Component for RGBLed {
                                 state: new_color.to_str(),
                                 blink: false
                             };
-                            Self::send_state(&new_state, &sender).await;
+                            Self::send_state(&new_state, &sender);
                             switch.store(false, Ordering::Release);
                         }
                         true => {
@@ -297,7 +286,7 @@ impl Component for RGBLed {
                             Self::send_state(&Self::State{
                                 state: new_color.to_str(),
                                 blink: true,
-                            }, &sender).await;
+                            }, &sender);
 
                             let timer = Instant::now();
                             let mut alt_color = new_color;
@@ -325,7 +314,7 @@ impl Component for RGBLed {
                             Self::send_state(&Self::State{
                                 state: LedColor::Off.to_str(),
                                 blink: false,
-                            }, &sender).await;
+                            }, &sender);
                             switch.store(false, Ordering::Release);
                         }
                     }
@@ -367,15 +356,6 @@ impl Component for RGBLed {
         Self::Params{
             blink_duration: dur
         }
-    }
-
-    async fn send_state(state: &Self::State, sender: &Sender<Any>) {
-        sender.send(Any {
-            type_url: String::from(Self::STATE_TYPE_URL),
-            value: state.encode_to_vec(),
-        }).await.map_err(|_e| DecideError::Component {
-            source: LedError::SendError.into() 
-        }).unwrap();
     }
 
     async fn shutdown(&mut self) {
@@ -451,6 +431,4 @@ pub enum LedError {
     GpioFlagsReqError{lines: [u32;3], dev: String, flag: String},
     #[error("could not set LED lines to value {value:?}")]
     GpioLinesSetError{value: [u8;3]},
-    #[error("could not send state update")]
-    SendError,
 }

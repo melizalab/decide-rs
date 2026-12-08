@@ -1,7 +1,5 @@
 use async_trait::async_trait;
-use decide_protocol::{error::DecideError, Component};
-use prost::Message;
-use prost_types::Any;
+use decide_protocol::{StateSender, error::DecideError, Component};
 use serde::Deserialize;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -9,7 +7,6 @@ use std::sync::{
 };
 use tokio::{
     self,
-    sync::mpsc,
     task::JoinHandle,
     time::{sleep, Duration},
 };
@@ -29,7 +26,7 @@ pub struct LightsConfig {
 pub struct Lights {
     on: Arc<AtomicBool>,
     blink: Arc<AtomicBool>,
-    state_sender: mpsc::Sender<Any>,
+    state_sender: StateSender,
     task_handle: Option<JoinHandle<()>>,
 }
 
@@ -41,7 +38,7 @@ impl Component for Lights {
     const STATE_TYPE_URL: &'static str = "melizalab.org/proto/lights_state";
     const PARAMS_TYPE_URL: &'static str = "melizalab.org/proto/lights_params";
 
-    fn new(config: Self::Config, state_sender: mpsc::Sender<Any>) -> Self {
+    fn new(config: Self::Config, state_sender: StateSender) -> Self {
         println!("Lights with config {:?}", config);
         Lights {
             on: Arc::new(AtomicBool::new(false)),
@@ -62,7 +59,7 @@ impl Component for Lights {
                     let old_state = on.fetch_xor(true, Ordering::AcqRel);
                     let new_state = !old_state;
                     let state = Self::State { on: new_state };
-                    Self::send_state(&state, &sender).await;
+                    Self::send_state(&state, &sender);
                 }
                 sleep(Duration::from_millis(100)).await;
             }
@@ -71,11 +68,8 @@ impl Component for Lights {
 
     fn change_state(&mut self, state: Self::State) -> Result<(), DecideError> {
         self.on.store(state.on, Ordering::Release);
-        let sender = self.state_sender.clone();
-        tokio::spawn(async move {
-            Self::send_state(&state, &sender).await;
-            trace!("state changed");
-        });
+        Self::send_state(&state, &self.state_sender);
+        trace!("state changed");
         Ok(())
     }
 
@@ -94,14 +88,6 @@ impl Component for Lights {
         Self::Params {
             blink: self.blink.load(Ordering::Acquire),
         }
-    }
-
-    async fn send_state(state: &Self::State, sender: &mpsc::Sender<Any>) {
-        tracing::debug!("Emiting state change");
-        sender.send(Any {
-            type_url: String::from(Self::STATE_TYPE_URL),
-            value: state.encode_to_vec(),
-        }).await.map_err(|e| DecideError::Component { source: e.into() }).unwrap();
     }
 
     async fn shutdown(&mut self) {

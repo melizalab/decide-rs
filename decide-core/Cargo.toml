@@ -30,7 +30,6 @@ futures = "0.3.17"
 serde-value = "0.7.0"
 sha3 = "0.10.6" # do not upgrade
 num-traits = "0.2.14"
-tokio-stream = "0.1.8"
 tokio-util = "0.7"
 httparse = "1.8"
 nix = { version = "0.29", features = ["feature", "hostname", "net"] }

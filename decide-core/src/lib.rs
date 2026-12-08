@@ -18,18 +18,15 @@ use decide_protocol::{
     proto, ComponentName,
     ComponentRequest::{self, *},
     GeneralRequest::{self, *},
-    Request, RequestType, Result,
+    Request, RequestType, Result, StateSender, StateUpdate,
 };
 use directories::ProjectDirs;
-use futures::{future, stream, Stream, StreamExt};
+use futures::future;
 use prost::Message;
-use prost_types::Any;
-use prost_types::Timestamp;
 use serde::Deserialize;
 use serde_value::Value;
 use sha3::{digest::Update, Digest, Sha3_256};
 use std::convert::TryFrom;
-use std::time::{SystemTime, UNIX_EPOCH};
 use std::{collections::HashMap, time::Duration};
 use std::{fs::File, io::Read};
 use tmq::Multipart;
@@ -38,7 +35,6 @@ use tokio::{
     task::JoinHandle,
     time::timeout,
 };
-use tokio_stream::wrappers::ReceiverStream;
 #[macro_use]
 extern crate tracing;
 use tracing::instrument;
@@ -66,6 +62,9 @@ pub struct ComponentCollection {
     components: HashMap<ComponentName, ComponentWorker>,
     locked: bool,
     config_id: String,
+    /// The receiving end of every component's `StateSender`, until the publisher
+    /// takes it.
+    state_updates: Option<mpsc::UnboundedReceiver<StateUpdate>>,
 }
 
 #[derive(Deserialize, Debug)]
@@ -79,7 +78,7 @@ struct ComponentsConfigItem {
 
 impl ComponentCollection {
     #[instrument]
-    pub fn new() -> anyhow::Result<(Self, impl Stream<Item = Multipart>)> {
+    pub fn new() -> anyhow::Result<Self> {
         let config_file = ProjectDirs::from("org", "meliza", "decide")
             .ok_or(ControllerError::NoConfigDir)?
             .config_dir()
@@ -93,7 +92,7 @@ impl ComponentCollection {
 
     pub fn from_reader<T: Read>(
         mut config_reader: T,
-    ) -> anyhow::Result<(Self, impl Stream<Item = Multipart>)> {
+    ) -> anyhow::Result<Self> {
         let mut file_buf: Vec<u8> = Vec::new();
         config_reader
             .read_to_end(&mut file_buf)
@@ -105,15 +104,18 @@ impl ComponentCollection {
             serde_yaml::from_slice(&file_buf[..]).map_err(ControllerError::from)?;
         let config_id = Sha3_256::new().chain(&file_buf).finalize();
         let config_id = format!("{:x}", config_id);
-        let (components, state_stream): (_, HashMap<_, _>) = components_config
+        // Every component reports state changes to one queue, so they are published
+        // in the order they happened.
+        let (updates_tx, updates_rx) = mpsc::unbounded_channel::<StateUpdate>();
+        let components = components_config
             .0
             .into_iter()
             .map(|(name, item)| {
                 let (request_tx, mut request_rx) = mpsc::channel::<RequestBundle>(100);
-                let (state_tx, state_rx) = mpsc::channel::<Any>(100);
+                let state_sender = StateSender::new(name.clone(), updates_tx.clone());
                 let config = item.config.clone();
                 let mut component =
-                    ComponentKind::from_name(&item.driver[..], item.config, state_tx)
+                    ComponentKind::from_name(&item.driver[..], item.config, state_sender)
                         .with_context(|| format!("failed to initialize {:?}", name))?;
                 let name_ = name.clone();
                 // The worker serves requests until its channel closes, then shuts the
@@ -132,21 +134,21 @@ impl ComponentCollection {
                     requests: request_tx,
                     task,
                 };
-                Ok(((name.clone(), worker), (name, state_rx.into())))
+                Ok((name, worker))
             })
-            .collect::<anyhow::Result<Vec<_>>>()?
-            .into_iter()
-            .unzip();
+            .collect::<anyhow::Result<HashMap<_, _>>>()?;
         debug!("components initialized");
-        let pub_stream = build_pub_stream(state_stream);
-        Ok((
-            ComponentCollection {
-                components,
-                config_id,
-                locked: false,
-            },
-            pub_stream,
-        ))
+        Ok(ComponentCollection {
+            components,
+            config_id,
+            locked: false,
+            state_updates: Some(updates_rx),
+        })
+    }
+
+    /// Takes the queue of state updates that components send, for the publisher.
+    pub(crate) fn take_state_updates(&mut self) -> Option<mpsc::UnboundedReceiver<StateUpdate>> {
+        self.state_updates.take()
     }
 
     pub async fn dispatch(&mut self, mut request: Multipart) -> Multipart {
@@ -288,27 +290,67 @@ async fn execute(
     .into())
 }
 
-fn build_pub_stream<I>(state_stream: I) -> impl Stream<Item = Multipart>
-where
-    I: IntoIterator<Item = (ComponentName, ReceiverStream<Any>)>,
-{
-    stream::select_all(
-        state_stream
-            .into_iter()
-            .map(|(name, state_rx)| state_rx.map(move |state| (name.clone(), state))),
-    )
-    .map(|(name, state)| {
-        let topic = String::from("state/") + &name.0;
-        let pub_message = proto::Pub {
-            state: Some(state),
-            time: Some(Timestamp {
-                seconds: SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .expect("time went backwards")
-                    .as_secs() as i64,
-                nanos: 0,
-            }),
+#[cfg(all(test, feature = "dummy-mode"))]
+mod tests {
+    use super::*;
+    use decide_protocol::Component;
+    use lights::Lights;
+    use prost_types::Any;
+
+    const CONFIG: &str = "
+left:
+  driver: Lights
+  config:
+    pin: 4
+right:
+  driver: Lights
+  config:
+    pin: 5
+";
+
+    /// A ChangeState request as the router socket delivers it, with the client's
+    /// identity and the empty delimiter frame in front.
+    fn change_lights(component: &str, on: bool) -> Multipart {
+        let state = Any {
+            type_url: Lights::STATE_TYPE_URL.into(),
+            value: lights::proto::State { on }.encode_to_vec(),
         };
-        Multipart::from(vec![topic.as_bytes(), &pub_message.encode_to_vec()[..]])
-    })
+        let request = Request {
+            request_type: RequestType::Component(ComponentRequest::ChangeState),
+            component: Some(ComponentName::from(component)),
+            body: proto::StateChange { state: Some(state) }.encode_to_vec(),
+        };
+        let mut message = Multipart::from(request);
+        message.push_front(zmq::Message::new());
+        message.push_front(zmq::Message::from(&b"client"[..]));
+        message
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn state_changes_are_queued_in_order() {
+        let mut components =
+            ComponentCollection::from_reader(CONFIG.as_bytes()).expect("load test config");
+        let mut updates = components.take_state_updates().expect("updates not taken yet");
+        let changes: Vec<(&str, bool)> = (0..20)
+            .map(|i| (if i % 2 == 0 { "left" } else { "right" }, i % 4 < 2))
+            .collect();
+        for (component, on) in &changes {
+            let mut reply = components.dispatch(change_lights(component, *on)).await;
+            let reply = proto::Reply::decode(&reply.pop_back().unwrap()[..]).unwrap();
+            assert_eq!(reply.result, Some(proto::reply::Result::Ok(())), "{}", component);
+        }
+
+        let mut times = Vec::new();
+        for (component, on) in &changes {
+            let update = timeout(Duration::from_secs(1), updates.recv())
+                .await
+                .expect("no update within 1 s")
+                .expect("an update for each change");
+            assert_eq!(update.component, ComponentName::from(*component));
+            let state = lights::proto::State::decode(&update.state.value[..]).unwrap();
+            assert_eq!(state.on, *on, "update for {} out of order", component);
+            times.push(update.time);
+        }
+        assert!(times.windows(2).all(|w| w[0] <= w[1]), "times went backwards");
+    }
 }

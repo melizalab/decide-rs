@@ -57,8 +57,7 @@ async fn main() -> anyhow::Result<()> {
     let sigint = signal(SignalKind::interrupt()).context("could not handle SIGINT")?;
     let sigterm = signal(SignalKind::terminate()).context("could not handle SIGTERM")?;
     tokio::spawn(shut_down_on_signal(sigint, sigterm, shutdown.clone()));
-    let (components, state_stream) =
-        ComponentCollection::new().context("could not initialize controller")?;
+    let components = ComponentCollection::new().context("could not initialize controller")?;
     let advertiser = if args.ssdp || args.ssdp_interface.is_some() {
         let interface = ssdp::Interface::find(args.ssdp_interface.as_deref())
             .context("could not choose an interface for SSDP")?;
@@ -66,7 +65,7 @@ async fn main() -> anyhow::Result<()> {
     } else {
         None
     };
-    let result = run::launch_decide(components, state_stream, shutdown).await;
+    let result = run::launch_decide(components, shutdown).await;
     if let Some(advertiser) = advertiser {
         if result.is_ok() {
             advertiser.say_goodbye().await;

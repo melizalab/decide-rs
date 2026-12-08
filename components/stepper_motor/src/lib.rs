@@ -6,19 +6,17 @@ use gpio_cdev::{AsyncLineEventHandle, Chip,
                 EventType,
                 LineRequestFlags,
                 MultiLineHandle};
-use prost::Message;
-use prost_types::Any;
 use serde::Deserialize;
 use thiserror::Error;
 use tokio::{self, time::{Duration, Instant}, sync::mpsc};
-use decide_protocol::{Component, error::DecideError};
+use decide_protocol::{StateSender, Component, error::DecideError};
 
 
 pub struct StepperMotor {
     running: Arc<AtomicBool>,
     direction: Arc<AtomicBool>,
     timeout_ms: Arc<AtomicU64>,
-    state_sender: mpsc::Sender<Any>,
+    state_sender: StateSender,
     req_sender: Option<mpsc::Sender<[bool; 2]>>, // communication between the state_change function and motor thread
     shutdown: Option<(tokio::task::JoinHandle<()>,
                       mpsc::Sender<bool>)>
@@ -32,7 +30,7 @@ impl Component for StepperMotor {
     const STATE_TYPE_URL: &'static str = "type.googleapis.com/SmState";
     const PARAMS_TYPE_URL: &'static str = "type.googleapis.com/SmParams";
 
-    fn new(_config: Self::Config, state_sender: mpsc::Sender<Any>) -> Self {
+    fn new(_config: Self::Config, state_sender: StateSender) -> Self {
         use std::fs;
         use std::path::Path;
 
@@ -105,7 +103,7 @@ impl Component for StepperMotor {
                     tracing::debug!("stepper motor running!");
                     running.store(state.running, Ordering::Release);
                     direction.store(state.direction, Ordering::Release);
-                    Self::send_state(&state, &state_sender).await;
+                    Self::send_state(&state, &state_sender);
                     let timer = Instant::now();
 
                     while Instant::now().duration_since(timer) <
@@ -130,7 +128,7 @@ impl Component for StepperMotor {
                     state.running = false;
                     running.store(state.running, Ordering::Release);
                     direction.store(state.direction, Ordering::Release);
-                    Self::send_state(&state, &state_sender).await;
+                    Self::send_state(&state, &state_sender);
                 } else {
                     tokio::time::sleep(Duration::from_micros(dt)).await;
                 }
@@ -174,15 +172,6 @@ impl Component for StepperMotor {
         Self::Params {
             timeout_ms: self.timeout_ms.load(Ordering::Acquire)
         }
-    }
-
-    async fn send_state(state: &Self::State, sender: &mpsc::Sender<Any>) {
-        tracing::debug!("Emiting state change");
-        sender.send(Any {
-            type_url: String::from(Self::STATE_TYPE_URL),
-            value: state.encode_to_vec(),
-        }).await.map_err(|_e| DecideError::Component { source:
-            StepperMotorError::SendError.into() }).unwrap();
     }
 
     async fn shutdown(&mut self) {

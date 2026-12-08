@@ -244,8 +244,6 @@ impl ConfFile {
 
 #[derive(Error, Debug)]
 pub enum PlaybackError {
-    #[error("could not send state update")]
-    SendError,
     #[error("error trying to open file {file:?}")]
     FileAccessError{file: String},
     #[error("error trying to read wav file {file:?}")]
