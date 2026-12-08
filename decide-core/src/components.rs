@@ -1,11 +1,11 @@
-use lights::Lights;
-use house_light::HouseLight;
-use peckboard::{PeckboardKeys, FinchboardKeys};
-use stepper_motor::StepperMotor;
-use range_finder::{TofSensor, Prox4040Sensor};
-use sound_alsa::AlsaPlayback;
 use gpio_led::{MonoLed, RGBLed};
 use gpio_switch::GpioSwitch;
+use house_light::HouseLight;
+use lights::Lights;
+use peckboard::{FinchboardKeys, PeckboardKeys};
+use range_finder::{Prox4040Sensor, TofSensor};
+use sound_alsa::AlsaPlayback;
+use stepper_motor::StepperMotor;
 
 macro_rules! impl_components {
     ($($component:ident),*) => {
@@ -164,4 +164,16 @@ macro_rules! impl_components {
     }
 }
 
-impl_components!(Lights,HouseLight,StepperMotor,PeckboardKeys,FinchboardKeys,AlsaPlayback,TofSensor,Prox4040Sensor,MonoLed,RGBLed,GpioSwitch);
+impl_components!(
+    Lights,
+    HouseLight,
+    StepperMotor,
+    PeckboardKeys,
+    FinchboardKeys,
+    AlsaPlayback,
+    TofSensor,
+    Prox4040Sensor,
+    MonoLed,
+    RGBLed,
+    GpioSwitch
+);

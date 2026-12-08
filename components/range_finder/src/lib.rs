@@ -1,27 +1,26 @@
-use thiserror::Error;
 use serde::Deserialize;
+use thiserror::Error;
 
 use async_trait::async_trait;
 use atomic_wait::{wait, wake_one};
+use decide_protocol::{error::DecideError, Component, StateSender};
 use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
 use std::sync::{atomic::AtomicBool, Arc};
 use tokio::{self, sync::mpsc, task::JoinHandle};
-use decide_protocol::{StateSender, error::DecideError, Component};
 
-use simple_moving_average::{SMA, NoSumSMA};
-use vl53l4cd::Vl53l4cd;
-use vcnl4040::{LedCurrent, LedDutyCycle, ProximityIntegrationTime, Vcnl4040};
 use hal::{delay, i2c};
 use i2cdev::linux::LinuxI2CBus;
 use linux_embedded_hal_async as hal;
+use simple_moving_average::{NoSumSMA, SMA};
+use vcnl4040::{LedCurrent, LedDutyCycle, ProximityIntegrationTime, Vcnl4040};
+use vl53l4cd::Vl53l4cd;
 
 pub struct TofSensor {
     polling: Arc<AtomicU32>,
     blocking: Arc<AtomicBool>,
     range: Arc<[AtomicU16; 2]>,
     state_sender: StateSender,
-    shutdown: Option<(JoinHandle<()>,
-                      mpsc::Sender<bool>)>
+    shutdown: Option<(JoinHandle<()>, mpsc::Sender<bool>)>,
 }
 
 pub struct Prox4040Sensor {
@@ -29,8 +28,7 @@ pub struct Prox4040Sensor {
     blocking: Arc<AtomicBool>,
     range: Arc<[AtomicU16; 2]>,
     state_sender: StateSender,
-    shutdown: Option<(JoinHandle<()>,
-                      mpsc::Sender<bool>)>
+    shutdown: Option<(JoinHandle<()>, mpsc::Sender<bool>)>,
 }
 
 #[async_trait]
@@ -41,73 +39,83 @@ impl Component for TofSensor {
     const STATE_TYPE_URL: &'static str = "type.googleapis.com/TofState";
     const PARAMS_TYPE_URL: &'static str = "type.googleapis.com/TofParams";
 
-    fn new(config: Self::Config, state_sender: StateSender) -> Self{
+    fn new(config: Self::Config, state_sender: StateSender) -> Self {
         TofSensor {
             polling: Arc::new(AtomicU32::new(1)),
             blocking: Arc::new(AtomicBool::new(false)),
             range: Arc::new([
                 AtomicU16::new(config.min_range),
-                AtomicU16::new(config.max_range)]),
+                AtomicU16::new(config.max_range),
+            ]),
             state_sender,
             shutdown: None,
         }
     }
 
     async fn init(&mut self, config: Self::Config) {
-
         let (shutdown_tx, mut shutdown_rx) = mpsc::channel(2);
         let sender = self.state_sender.clone();
 
         let obj_range = Arc::clone(&self.range);
         let obj_polling = Arc::clone(&self.polling);
 
-        let trip_handle = tokio::spawn(async move{
+        let trip_handle = tokio::spawn(async move {
             let dev = i2c::LinuxI2c::new(
                 LinuxI2CBus::new(config.i2c_bus.clone())
-                    .map_err(|_e| DecideError::Component { source:
-                        TofError::InvalidFs{path: config.i2c_bus.clone()}.into()
-                    }).unwrap()
+                    .map_err(|_e| DecideError::Component {
+                        source: TofError::InvalidFs {
+                            path: config.i2c_bus.clone(),
+                        }
+                        .into(),
+                    })
+                    .unwrap(),
             );
-            let mut sensor = Vl53l4cd::new(
-                dev,
-                delay::LinuxDelay,
-                vl53l4cd::wait::Poll
-            );
-            let range = obj_range.iter()
+            let mut sensor = Vl53l4cd::new(dev, delay::LinuxDelay, vl53l4cd::wait::Poll);
+            let range = obj_range
+                .iter()
                 .map(|r| r.load(Ordering::Relaxed))
                 .collect::<Vec<u16>>();
-            let timing = vec![
-                config.budget.clamp(10, 200),
-                config.interval
-            ];
+            let timing = vec![config.budget.clamp(10, 200), config.interval];
             let mut blocking = false;
 
-            sensor.init().await
-                .map_err(|_e| DecideError::Component {source:
-                    TofError::I2CError {tag:"init".to_string()}.into() })
+            sensor
+                .init()
+                .await
+                .map_err(|_e| DecideError::Component {
+                    source: TofError::I2CError {
+                        tag: "init".to_string(),
+                    }
+                    .into(),
+                })
                 .unwrap();
-            sensor.set_range_timing(timing[0], timing[1]).await
-                .map_err(|_e| DecideError::Component {source:
-                    TofError::I2CError {tag:"set_range_timing".to_string()}.into() })
+            sensor
+                .set_range_timing(timing[0], timing[1])
+                .await
+                .map_err(|_e| DecideError::Component {
+                    source: TofError::I2CError {
+                        tag: "set_range_timing".to_string(),
+                    }
+                    .into(),
+                })
                 .unwrap();
             let mut rolling_range = NoSumSMA::<_, u16, 5>::new();
             let mut mean_range: u16;
             let mut error_count: u8 = 0;
             'engine: loop {
                 if shutdown_rx.try_recv().unwrap_err() == mpsc::error::TryRecvError::Disconnected {
-                    break 'engine
+                    break 'engine;
                 };
                 wait(&obj_polling, 0);
                 sensor.start_ranging().await.unwrap();
-                'measure: while obj_polling.load(Ordering::Acquire)==1 {
+                'measure: while obj_polling.load(Ordering::Acquire) == 1 {
                     match sensor.measure().await {
                         Err(_e) => {
                             tracing::warn!("measure invalid! {_e}");
-                            if error_count+1 > 20 {
+                            if error_count + 1 > 20 {
                                 panic!("{}", &TofError::MeasureError);
                             } else {
-                                error_count +=1;
-                                continue 'measure
+                                error_count += 1;
+                                continue 'measure;
                             }
                         }
                         Ok(measure) => {
@@ -118,18 +126,30 @@ impl Component for TofSensor {
                                 if (mean_range > range[0]) & (mean_range < range[1]) & (!blocking) {
                                     tracing::info!("rangefinder blocked!");
                                     Self::send_state(
-                                        &Self::State { polling: true, blocking: true }, &sender);
+                                        &Self::State {
+                                            polling: true,
+                                            blocking: true,
+                                        },
+                                        &sender,
+                                    );
                                     blocking = true
-                                } else if blocking & ((mean_range < range[0]) | (mean_range > range[1])) {
+                                } else if blocking
+                                    & ((mean_range < range[0]) | (mean_range > range[1]))
+                                {
                                     tracing::info!("rangefinder unblocked!");
                                     Self::send_state(
-                                        &Self::State { polling: true, blocking: false }, &sender);
+                                        &Self::State {
+                                            polling: true,
+                                            blocking: false,
+                                        },
+                                        &sender,
+                                    );
                                     blocking = false
                                 }
                             }
                         }
                     }
-                };
+                }
                 sensor.stop_ranging().await.unwrap();
             }
         });
@@ -139,8 +159,8 @@ impl Component for TofSensor {
 
     fn change_state(&mut self, state: Self::State) -> decide_protocol::Result<()> {
         match state.polling {
-            true => { self.polling.store(1, Ordering::Release) }
-            false => { self.polling.store(0, Ordering::Release) }
+            true => self.polling.store(1, Ordering::Release),
+            false => self.polling.store(0, Ordering::Release),
         };
         wake_one(self.polling.as_ref());
         Ok(())
@@ -158,7 +178,7 @@ impl Component for TofSensor {
         };
         Self::State {
             polling,
-            blocking: self.blocking.load(Ordering::Relaxed)
+            blocking: self.blocking.load(Ordering::Relaxed),
         }
     }
 
@@ -183,60 +203,95 @@ impl Component for Prox4040Sensor {
     const STATE_TYPE_URL: &'static str = "type.googleapis.com/TofState";
     const PARAMS_TYPE_URL: &'static str = "type.googleapis.com/TofParams";
 
-    fn new(config: Self::Config, state_sender: StateSender) -> Self{
+    fn new(config: Self::Config, state_sender: StateSender) -> Self {
         Prox4040Sensor {
             polling: Arc::new(AtomicU32::new(1)),
             blocking: Arc::new(AtomicBool::new(false)),
             range: Arc::new([
                 AtomicU16::new(config.min_range),
-                AtomicU16::new(config.max_range)]),
+                AtomicU16::new(config.max_range),
+            ]),
             state_sender,
             shutdown: None,
         }
     }
 
     async fn init(&mut self, config: Self::Config) {
-
         let (shutdown_tx, mut shutdown_rx) = mpsc::channel(2);
         let sender = self.state_sender.clone();
 
         let obj_range = Arc::clone(&self.range);
         let obj_polling = Arc::clone(&self.polling);
 
-        let trip_handle = tokio::spawn(async move{
+        let trip_handle = tokio::spawn(async move {
             let dev = i2c::LinuxI2c::new(
                 LinuxI2CBus::new(config.i2c_bus.clone())
-                    .map_err(|_e| DecideError::Component { source:
-                        TofError::InvalidFs{path: config.i2c_bus.clone()}.into()
-                    }).unwrap()
+                    .map_err(|_e| DecideError::Component {
+                        source: TofError::InvalidFs {
+                            path: config.i2c_bus.clone(),
+                        }
+                        .into(),
+                    })
+                    .unwrap(),
             );
             let mut sensor = Vcnl4040::new(dev);
 
-            let range = obj_range.iter()
+            let range = obj_range
+                .iter()
                 .map(|r| r.load(Ordering::Relaxed))
                 .collect::<Vec<u16>>();
             let mut blocking = false;
 
-            sensor.init(false).await
-                .map_err(|_e| DecideError::Component {source:
-                    TofError::I2CError {tag:"init".to_string()}.into() })
+            sensor
+                .init(false)
+                .await
+                .map_err(|_e| DecideError::Component {
+                    source: TofError::I2CError {
+                        tag: "init".to_string(),
+                    }
+                    .into(),
+                })
                 .unwrap();
-            sensor.enable_proximity(true).await
-                .map_err(|_e| DecideError::Component {source:
-                    TofError::I2CError {tag:"init".to_string()}.into() })
+            sensor
+                .enable_proximity(true)
+                .await
+                .map_err(|_e| DecideError::Component {
+                    source: TofError::I2CError {
+                        tag: "init".to_string(),
+                    }
+                    .into(),
+                })
                 .unwrap();
 
-            sensor.set_proximity_led_current(LedCurrent::Current100mA).await
-                .map_err(|_e| DecideError::Component {source:
-                    TofError::I2CError {tag:"set current".to_string()}.into() })
+            sensor
+                .set_proximity_led_current(LedCurrent::Current100mA)
+                .await
+                .map_err(|_e| DecideError::Component {
+                    source: TofError::I2CError {
+                        tag: "set current".to_string(),
+                    }
+                    .into(),
+                })
                 .unwrap();
-            sensor.set_proximity_led_duty_cycle(LedDutyCycle::Duty1_160).await
-                .map_err(|_e| DecideError::Component {source:
-                    TofError::I2CError {tag:"set duty cycle".to_string()}.into() })
+            sensor
+                .set_proximity_led_duty_cycle(LedDutyCycle::Duty1_160)
+                .await
+                .map_err(|_e| DecideError::Component {
+                    source: TofError::I2CError {
+                        tag: "set duty cycle".to_string(),
+                    }
+                    .into(),
+                })
                 .unwrap();
-            sensor.set_proximity_integration_time(ProximityIntegrationTime::Time2T).await
-                .map_err(|_e| DecideError::Component {source:
-                    TofError::I2CError {tag:"set integration time".to_string()}.into() })
+            sensor
+                .set_proximity_integration_time(ProximityIntegrationTime::Time2T)
+                .await
+                .map_err(|_e| DecideError::Component {
+                    source: TofError::I2CError {
+                        tag: "set integration time".to_string(),
+                    }
+                    .into(),
+                })
                 .unwrap();
 
             let mut rolling_range = NoSumSMA::<_, u16, 5>::new();
@@ -244,29 +299,35 @@ impl Component for Prox4040Sensor {
 
             loop {
                 if shutdown_rx.try_recv().unwrap_err() == mpsc::error::TryRecvError::Disconnected {
-                    break
+                    break;
                 };
                 wait(&obj_polling, 0);
-                while obj_polling.load(Ordering::Acquire)==1 {
+                while obj_polling.load(Ordering::Acquire) == 1 {
                     let distance = sensor.get_proximity().await.unwrap();
                     rolling_range.add_sample(distance);
                     mean_range = rolling_range.get_average();
                     if (mean_range > range[0]) & (mean_range < range[1]) & (!blocking) {
                         tracing::info!("rangefinder blocked!");
                         Self::send_state(
-                            &Self::State { polling: true, blocking: true },
-                            &sender
+                            &Self::State {
+                                polling: true,
+                                blocking: true,
+                            },
+                            &sender,
                         );
                         blocking = true
                     } else if blocking & ((mean_range < range[0]) | (mean_range > range[1])) {
                         tracing::info!("rangefinder unblocked!");
                         Self::send_state(
-                            &Self::State { polling: true, blocking: false },
-                            &sender
+                            &Self::State {
+                                polling: true,
+                                blocking: false,
+                            },
+                            &sender,
                         );
                         blocking = false
                     }
-                };
+                }
             }
         });
         self.shutdown = Some((trip_handle, shutdown_tx));
@@ -275,8 +336,8 @@ impl Component for Prox4040Sensor {
 
     fn change_state(&mut self, state: Self::State) -> decide_protocol::Result<()> {
         match state.polling {
-            true => { self.polling.store(1, Ordering::Release) }
-            false => { self.polling.store(0, Ordering::Release) }
+            true => self.polling.store(1, Ordering::Release),
+            false => self.polling.store(0, Ordering::Release),
         };
         // block_on(
         //     Self::send_state(&Self::State { polling: true, blocking: false }, &self.state_sender.clone())
@@ -297,7 +358,7 @@ impl Component for Prox4040Sensor {
         };
         Self::State {
             polling,
-            blocking: self.blocking.load(Ordering::Relaxed)
+            blocking: self.blocking.load(Ordering::Relaxed),
         }
     }
 
@@ -313,7 +374,6 @@ impl Component for Prox4040Sensor {
         }
     }
 }
-
 
 pub mod proto {
     include!(concat!(env!("OUT_DIR"), "/_.rs"));
@@ -331,9 +391,9 @@ pub struct Config {
 #[derive(Error, Debug)]
 pub enum TofError {
     #[error("could not access file {path:?}")]
-    InvalidFs{path: String},
+    InvalidFs { path: String },
     #[error("error accessing I2C device for {tag:?}")]
-    I2CError{tag: String},
+    I2CError { tag: String },
     #[error("too many invalid readings from device.")]
     MeasureError,
 }

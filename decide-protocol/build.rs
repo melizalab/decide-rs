@@ -1,5 +1,5 @@
-use std::io::Result;
 use protobuf_src;
+use std::io::Result;
 
 extern crate prost_build;
 

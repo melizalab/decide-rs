@@ -1,13 +1,18 @@
 use async_trait::async_trait;
-use decide_protocol::{StateSender, error::DecideError,
-                      Component};
+use decide_protocol::{error::DecideError, Component, StateSender};
 use gpio_cdev::{Chip, LineRequestFlags};
 use serde::Deserialize;
 use thiserror::Error;
 
-use std::sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU64, Ordering}};
-use tokio::{self, sync::mpsc::{self, Sender},
-            time::{sleep, Duration, Instant}};
+use std::sync::{
+    atomic::{AtomicBool, AtomicU64, Ordering},
+    Arc, Mutex,
+};
+use tokio::{
+    self,
+    sync::mpsc::{self, Sender},
+    time::{sleep, Duration, Instant},
+};
 
 pub struct MonoLed {
     switch: Arc<AtomicBool>,
@@ -15,7 +20,7 @@ pub struct MonoLed {
     blink: Arc<AtomicBool>,
     blink_duration: Arc<AtomicU64>,
     state_sender: StateSender,
-    shutdown: Option<Sender<bool>>
+    shutdown: Option<Sender<bool>>,
 }
 pub struct RGBLed {
     switch: Arc<AtomicBool>,
@@ -23,7 +28,8 @@ pub struct RGBLed {
     blink: Arc<AtomicBool>,
     blink_duration: Arc<AtomicU64>,
     state_sender: StateSender,
-    shutdown: Option<Sender<bool>>}
+    shutdown: Option<Sender<bool>>,
+}
 
 #[derive(Deserialize)]
 pub struct RGBLedConfig {
@@ -46,7 +52,7 @@ impl Component for MonoLed {
     type Params = proto::LedParams;
     type Config = MonoLedConfig;
     const STATE_TYPE_URL: &'static str = "type.googleapis.com/LedState";
-    const PARAMS_TYPE_URL: &'static str =  "type.googleapis.com/LedParams";
+    const PARAMS_TYPE_URL: &'static str = "type.googleapis.com/LedParams";
 
     fn new(_config: Self::Config, sender: StateSender) -> Self {
         MonoLed {
@@ -55,7 +61,7 @@ impl Component for MonoLed {
             blink: Arc::new(AtomicBool::new(false)),
             blink_duration: Arc::new(AtomicU64::new(4000)),
             state_sender: sender,
-            shutdown: None
+            shutdown: None,
         }
     }
 
@@ -68,37 +74,53 @@ impl Component for MonoLed {
         let (shutdown_tx, mut shutdown_rx) = mpsc::channel(1);
 
         let mut dev_chip = Chip::new(&config.gpio_chip)
-            .map_err(|_e| DecideError::Component { source:
-                LedError::GpioChipError { dev: config.gpio_chip.clone() }.into()
-            }).unwrap();
+            .map_err(|_e| DecideError::Component {
+                source: LedError::GpioChipError {
+                    dev: config.gpio_chip.clone(),
+                }
+                .into(),
+            })
+            .unwrap();
 
-        let handle = dev_chip.get_line(config.gpio_line)
-            .map_err(|_e| DecideError::Component { source:
-                LedError::GpioLineReqError {
-                    line:config.gpio_line,
-                    dev:config.gpio_chip.clone()
-                }.into()
-            }).unwrap()
-            .request(LineRequestFlags::OUTPUT, LedColor::Off.mono_as_value(), "gpio_mono_led")
-            .map_err(|_e| DecideError::Component { source:
-                LedError::GpioFlagReqError {
-                    line:config.gpio_line,
-                    dev:config.gpio_chip.clone(),
-                    flag:"OUT".to_string()
-                }.into()
-            }).unwrap();
+        let handle = dev_chip
+            .get_line(config.gpio_line)
+            .map_err(|_e| DecideError::Component {
+                source: LedError::GpioLineReqError {
+                    line: config.gpio_line,
+                    dev: config.gpio_chip.clone(),
+                }
+                .into(),
+            })
+            .unwrap()
+            .request(
+                LineRequestFlags::OUTPUT,
+                LedColor::Off.mono_as_value(),
+                "gpio_mono_led",
+            )
+            .map_err(|_e| DecideError::Component {
+                source: LedError::GpioFlagReqError {
+                    line: config.gpio_line,
+                    dev: config.gpio_chip.clone(),
+                    flag: "OUT".to_string(),
+                }
+                .into(),
+            })
+            .unwrap();
 
         let _led_handle = tokio::spawn(async move {
             loop {
                 if shutdown_rx.try_recv().unwrap_err() == mpsc::error::TryRecvError::Disconnected {
-                    handle.set_value(0)
+                    handle
+                        .set_value(0)
                         .map_err(|_e| DecideError::Component {
                             source: LedError::GpioLineSetError {
                                 line: handle.line().offset(),
-                                value: 0
-                            }.into()
-                        }).unwrap();
-                    break
+                                value: 0,
+                            }
+                            .into(),
+                        })
+                        .unwrap();
+                    break;
                 }
                 let switch_on = switch.load(Ordering::Acquire);
                 if switch_on {
@@ -106,16 +128,19 @@ impl Component for MonoLed {
                     let blinky = blink.load(Ordering::Acquire);
                     match blinky {
                         false => {
-                            handle.set_value(new_color.mono_as_value())
-                                .map_err(|_e| DecideError::Component { source:
-                                    LedError::GpioLineSetError {
+                            handle
+                                .set_value(new_color.mono_as_value())
+                                .map_err(|_e| DecideError::Component {
+                                    source: LedError::GpioLineSetError {
                                         line: handle.line().offset(),
-                                        value: new_color.mono_as_value()
-                                    }.into()
-                                }).unwrap();
-                            let new_state = Self::State{
+                                        value: new_color.mono_as_value(),
+                                    }
+                                    .into(),
+                                })
+                                .unwrap();
+                            let new_state = Self::State {
                                 state: new_color.to_str(),
-                                blink: false
+                                blink: false,
                             };
                             Self::send_state(&new_state, &sender);
                             switch.store(false, Ordering::Release);
@@ -124,35 +149,53 @@ impl Component for MonoLed {
                             let blink_dur = blink_duration.load(Ordering::Acquire);
                             let timer = Instant::now();
                             let mut alt_color = new_color;
-                            Self::send_state(&Self::State{
-                                state: new_color.to_str(),
-                                blink: true,
-                            }, &sender);
+                            Self::send_state(
+                                &Self::State {
+                                    state: new_color.to_str(),
+                                    blink: true,
+                                },
+                                &sender,
+                            );
 
-                            while Instant::now().duration_since(timer) < Duration::from_millis(blink_dur) {
-                                handle.set_value(alt_color.mono_as_value())
-                                    .map_err(|_e: gpio_cdev::Error| DecideError::Component { source:
-                                        LedError::GpioLineSetError {
+                            while Instant::now().duration_since(timer)
+                                < Duration::from_millis(blink_dur)
+                            {
+                                handle
+                                    .set_value(alt_color.mono_as_value())
+                                    .map_err(|_e: gpio_cdev::Error| DecideError::Component {
+                                        source: LedError::GpioLineSetError {
                                             line: handle.line().offset(),
-                                            value: alt_color.mono_as_value()
-                                        }.into()
-                                }).unwrap();
-                                alt_color = if alt_color==new_color {LedColor::Off} else {new_color}; 
+                                            value: alt_color.mono_as_value(),
+                                        }
+                                        .into(),
+                                    })
+                                    .unwrap();
+                                alt_color = if alt_color == new_color {
+                                    LedColor::Off
+                                } else {
+                                    new_color
+                                };
                             }
 
-                            handle.set_value(LedColor::Off.mono_as_value())
-                                .map_err(|_e: gpio_cdev::Error| DecideError::Component { source:
-                                    LedError::GpioLineSetError {
+                            handle
+                                .set_value(LedColor::Off.mono_as_value())
+                                .map_err(|_e: gpio_cdev::Error| DecideError::Component {
+                                    source: LedError::GpioLineSetError {
                                         line: handle.line().offset(),
-                                        value: LedColor::Off.mono_as_value()
-                                    }.into()
-                            }).unwrap();
+                                        value: LedColor::Off.mono_as_value(),
+                                    }
+                                    .into(),
+                                })
+                                .unwrap();
 
                             blink.store(false, Ordering::Release);
-                            Self::send_state(&Self::State{
-                                state: LedColor::Off.to_str(),
-                                blink: false,
-                            }, &sender);
+                            Self::send_state(
+                                &Self::State {
+                                    state: LedColor::Off.to_str(),
+                                    blink: false,
+                                },
+                                &sender,
+                            );
                             switch.store(false, Ordering::Release);
                         }
                     }
@@ -176,7 +219,8 @@ impl Component for MonoLed {
 
     fn set_parameters(&mut self, params: Self::Params) -> decide_protocol::Result<()> {
         tracing::debug!("Changing LED blink duration.");
-        self.blink_duration.store(params.blink_duration, Ordering::Release);
+        self.blink_duration
+            .store(params.blink_duration, Ordering::Release);
         Ok(())
     }
 
@@ -185,13 +229,13 @@ impl Component for MonoLed {
         let blink = self.blink.load(Ordering::Acquire);
         Self::State {
             state: state.to_str(),
-            blink
+            blink,
         }
     }
 
     fn get_parameters(&self) -> Self::Params {
-        Self::Params{
-            blink_duration: self.blink_duration.load(Ordering::Acquire)
+        Self::Params {
+            blink_duration: self.blink_duration.load(Ordering::Acquire),
         }
     }
 
@@ -207,7 +251,7 @@ impl Component for RGBLed {
     type Params = proto::LedParams;
     type Config = RGBLedConfig;
     const STATE_TYPE_URL: &'static str = "type.googleapis.com/LedState";
-    const PARAMS_TYPE_URL: &'static str =  "type.googleapis.com/LedParams";
+    const PARAMS_TYPE_URL: &'static str = "type.googleapis.com/LedParams";
 
     fn new(_config: Self::Config, sender: StateSender) -> Self {
         RGBLed {
@@ -216,7 +260,7 @@ impl Component for RGBLed {
             blink: Arc::new(AtomicBool::new(false)),
             blink_duration: Arc::new(AtomicU64::new(4000)),
             state_sender: sender,
-            shutdown: None
+            shutdown: None,
         }
     }
 
@@ -227,38 +271,54 @@ impl Component for RGBLed {
         let blink_duration = self.blink_duration.clone();
         let sender = self.state_sender.clone();
         let (shutdown_tx, mut shutdown_rx) = mpsc::channel(1);
-        
-        let mut dev_chip = Chip::new(&config.gpio_chip)
-            .map_err(|_e| DecideError::Component { source:
-                LedError::GpioChipError { dev: config.gpio_chip.clone() }.into()
-            }).unwrap();
 
-        let handle = dev_chip.get_lines(&config.gpio_lines)
-            .map_err(|_e| DecideError::Component { source:
-                LedError::GpioLinesReqError {
+        let mut dev_chip = Chip::new(&config.gpio_chip)
+            .map_err(|_e| DecideError::Component {
+                source: LedError::GpioChipError {
+                    dev: config.gpio_chip.clone(),
+                }
+                .into(),
+            })
+            .unwrap();
+
+        let handle = dev_chip
+            .get_lines(&config.gpio_lines)
+            .map_err(|_e| DecideError::Component {
+                source: LedError::GpioLinesReqError {
                     lines: config.gpio_lines.clone(),
-                    dev:config.gpio_chip.clone()
-                }.into()
-            }).unwrap()
-            .request(LineRequestFlags::OUTPUT, &LedColor::Off.as_value(), "gpio_rgb_led")
-            .map_err(|_e| DecideError::Component { source:
-                LedError::GpioFlagsReqError {
+                    dev: config.gpio_chip.clone(),
+                }
+                .into(),
+            })
+            .unwrap()
+            .request(
+                LineRequestFlags::OUTPUT,
+                &LedColor::Off.as_value(),
+                "gpio_rgb_led",
+            )
+            .map_err(|_e| DecideError::Component {
+                source: LedError::GpioFlagsReqError {
                     lines: config.gpio_lines.clone(),
-                    dev:config.gpio_chip.clone(),
-                    flag:"OUT".to_string()
-                }.into()
-            }).unwrap();
+                    dev: config.gpio_chip.clone(),
+                    flag: "OUT".to_string(),
+                }
+                .into(),
+            })
+            .unwrap();
 
         let _led_handle = tokio::spawn(async move {
             loop {
                 if shutdown_rx.try_recv().unwrap_err() == mpsc::error::TryRecvError::Disconnected {
-                    handle.set_values(&LedColor::Off.as_value())
+                    handle
+                        .set_values(&LedColor::Off.as_value())
                         .map_err(|_e| DecideError::Component {
                             source: LedError::GpioLinesSetError {
-                                value: LedColor::Off.as_value()
-                            }.into()
-                        }).unwrap();
-                    break
+                                value: LedColor::Off.as_value(),
+                            }
+                            .into(),
+                        })
+                        .unwrap();
+                    break;
                 };
 
                 let switch_on = switch.load(Ordering::Acquire);
@@ -268,53 +328,74 @@ impl Component for RGBLed {
                     match blinky {
                         false => {
                             tracing::debug!("changing LED state!");
-                            handle.set_values(&new_color.as_value())
-                                .map_err(|_e| DecideError::Component { source:
-                                    LedError::GpioLinesSetError {
-                                        value: new_color.as_value()
-                                    }.into()
-                                }).unwrap();
-                            let new_state = Self::State{
+                            handle
+                                .set_values(&new_color.as_value())
+                                .map_err(|_e| DecideError::Component {
+                                    source: LedError::GpioLinesSetError {
+                                        value: new_color.as_value(),
+                                    }
+                                    .into(),
+                                })
+                                .unwrap();
+                            let new_state = Self::State {
                                 state: new_color.to_str(),
-                                blink: false
+                                blink: false,
                             };
                             Self::send_state(&new_state, &sender);
                             switch.store(false, Ordering::Release);
                         }
                         true => {
                             let blink_dur = blink_duration.load(Ordering::Acquire);
-                            Self::send_state(&Self::State{
-                                state: new_color.to_str(),
-                                blink: true,
-                            }, &sender);
+                            Self::send_state(
+                                &Self::State {
+                                    state: new_color.to_str(),
+                                    blink: true,
+                                },
+                                &sender,
+                            );
 
                             let timer = Instant::now();
                             let mut alt_color = new_color;
                             tracing::debug!("blinking LED!");
-                            while Instant::now().duration_since(timer) < Duration::from_millis(blink_dur) {
-                                handle.set_values(&alt_color.as_value())
-                                    .map_err(|_e| DecideError::Component { source:
-                                        LedError::GpioLinesSetError {
-                                            value: new_color.as_value()
-                                        }.into()
-                                    }).unwrap();
-                                alt_color = if alt_color==new_color {LedColor::Off} else {new_color};
+                            while Instant::now().duration_since(timer)
+                                < Duration::from_millis(blink_dur)
+                            {
+                                handle
+                                    .set_values(&alt_color.as_value())
+                                    .map_err(|_e| DecideError::Component {
+                                        source: LedError::GpioLinesSetError {
+                                            value: new_color.as_value(),
+                                        }
+                                        .into(),
+                                    })
+                                    .unwrap();
+                                alt_color = if alt_color == new_color {
+                                    LedColor::Off
+                                } else {
+                                    new_color
+                                };
                                 sleep(Duration::from_millis(200)).await;
                             }
 
-                            handle.set_values(&LedColor::Off.as_value())
-                                .map_err(|_e| DecideError::Component { source:
-                                    LedError::GpioLinesSetError {
-                                        value: new_color.as_value()
-                                    }.into()
-                                }).unwrap();
+                            handle
+                                .set_values(&LedColor::Off.as_value())
+                                .map_err(|_e| DecideError::Component {
+                                    source: LedError::GpioLinesSetError {
+                                        value: new_color.as_value(),
+                                    }
+                                    .into(),
+                                })
+                                .unwrap();
                             tracing::debug!("finished blinking LED!");
 
                             blink.store(false, Ordering::Release);
-                            Self::send_state(&Self::State{
-                                state: LedColor::Off.to_str(),
-                                blink: false,
-                            }, &sender);
+                            Self::send_state(
+                                &Self::State {
+                                    state: LedColor::Off.to_str(),
+                                    blink: false,
+                                },
+                                &sender,
+                            );
                             switch.store(false, Ordering::Release);
                         }
                     }
@@ -338,7 +419,8 @@ impl Component for RGBLed {
 
     fn set_parameters(&mut self, params: Self::Params) -> decide_protocol::Result<()> {
         tracing::debug!("Setting blink duration to {:?}", params.blink_duration);
-        self.blink_duration.store(params.blink_duration, Ordering::Release);
+        self.blink_duration
+            .store(params.blink_duration, Ordering::Release);
         Ok(())
     }
 
@@ -347,14 +429,14 @@ impl Component for RGBLed {
         let blink = self.blink.load(Ordering::Acquire);
         Self::State {
             state: state.to_str(),
-            blink
+            blink,
         }
     }
 
     fn get_parameters(&self) -> Self::Params {
         let dur = self.blink_duration.load(Ordering::Acquire);
-        Self::Params{
-            blink_duration: dur
+        Self::Params {
+            blink_duration: dur,
         }
     }
 
@@ -364,7 +446,6 @@ impl Component for RGBLed {
     }
 }
 
-
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum LedColor {
     Off,
@@ -372,34 +453,34 @@ pub enum LedColor {
     Red,
     Green,
     White,
-    On
+    On,
 }
 impl LedColor {
     fn as_value(&self) -> [u8; 3] {
         match self {
-            LedColor::Off => {[0,0,0]}
-            LedColor::Blue => {[1,0,0]}
-            LedColor::Red => {[0,1,0]}
-            LedColor::Green => {[0,0,1]}
-            LedColor::White => {[1,1,1]}
-            LedColor::On => {[1,1,1]}
+            LedColor::Off => [0, 0, 0],
+            LedColor::Blue => [1, 0, 0],
+            LedColor::Red => [0, 1, 0],
+            LedColor::Green => [0, 0, 1],
+            LedColor::White => [1, 1, 1],
+            LedColor::On => [1, 1, 1],
         }
     }
     fn mono_as_value(&self) -> u8 {
         match self {
             LedColor::Off => 0,
             LedColor::On => 1,
-            _ => 1
+            _ => 1,
         }
     }
     fn to_str(&self) -> String {
         match self {
-            LedColor::Off => {"off".to_string()}
-            LedColor::Red => {"red".to_string()}
-            LedColor::Blue => {"blue".to_string()}
-            LedColor::Green => {"green".to_string()}
-            LedColor::White => {"white".to_string()}
-            LedColor::On => {"on".to_string()}
+            LedColor::Off => "off".to_string(),
+            LedColor::Red => "red".to_string(),
+            LedColor::Blue => "blue".to_string(),
+            LedColor::Green => "green".to_string(),
+            LedColor::White => "white".to_string(),
+            LedColor::On => "on".to_string(),
         }
     }
     fn from_str(text: &str) -> Self {
@@ -410,7 +491,7 @@ impl LedColor {
             "green" => LedColor::Green,
             "white" => LedColor::White,
             "on" => LedColor::On,
-            _ => LedColor::Off
+            _ => LedColor::Off,
         }
     }
 }
@@ -418,17 +499,25 @@ impl LedColor {
 #[derive(Error, Debug)]
 pub enum LedError {
     #[error("could not request gpio device {dev:?}.")]
-    GpioChipError{dev:String},
+    GpioChipError { dev: String },
     #[error("could not request gpio line {line:?} from {dev:?}.")]
-    GpioLineReqError{line: u32, dev: String},
+    GpioLineReqError { line: u32, dev: String },
     #[error("could not set line {line:?} from {dev:?} to mode {flag:?}")]
-    GpioFlagReqError{line: u32, dev: String, flag: String},
+    GpioFlagReqError {
+        line: u32,
+        dev: String,
+        flag: String,
+    },
     #[error("could not set LED line {line:?} to value {value:?}")]
-    GpioLineSetError{line: u32, value: u8},
+    GpioLineSetError { line: u32, value: u8 },
     #[error("could not request gpio lines {lines:?} from {dev:?}.")]
-    GpioLinesReqError{lines: [u32;3], dev: String},
+    GpioLinesReqError { lines: [u32; 3], dev: String },
     #[error("could not set lines {lines:?} from {dev:?} to mode {flag:?}")]
-    GpioFlagsReqError{lines: [u32;3], dev: String, flag: String},
+    GpioFlagsReqError {
+        lines: [u32; 3],
+        dev: String,
+        flag: String,
+    },
     #[error("could not set LED lines to value {value:?}")]
-    GpioLinesSetError{value: [u8;3]},
+    GpioLinesSetError { value: [u8; 3] },
 }

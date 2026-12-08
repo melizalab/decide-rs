@@ -90,9 +90,7 @@ impl ComponentCollection {
         Self::from_reader(reader)
     }
 
-    pub fn from_reader<T: Read>(
-        mut config_reader: T,
-    ) -> anyhow::Result<Self> {
+    pub fn from_reader<T: Read>(mut config_reader: T) -> anyhow::Result<Self> {
         let mut file_buf: Vec<u8> = Vec::new();
         config_reader
             .read_to_end(&mut file_buf)
@@ -163,7 +161,10 @@ impl ComponentCollection {
 
     async fn handle_request(&mut self, request: Multipart) -> Result<proto::Reply> {
         let request = Request::try_from(request)?;
-        info!("received request {:?} for {:?}", request.request_type, request.component);
+        info!(
+            "received request {:?} for {:?}",
+            request.request_type, request.component
+        );
         match request.request_type {
             RequestType::General(req) => self.handle_general(req, request.body).await,
             RequestType::Component(req) => self.handle_component(req, request).await,
@@ -330,14 +331,21 @@ right:
     async fn state_changes_are_queued_in_order() {
         let mut components =
             ComponentCollection::from_reader(CONFIG.as_bytes()).expect("load test config");
-        let mut updates = components.take_state_updates().expect("updates not taken yet");
+        let mut updates = components
+            .take_state_updates()
+            .expect("updates not taken yet");
         let changes: Vec<(&str, bool)> = (0..20)
             .map(|i| (if i % 2 == 0 { "left" } else { "right" }, i % 4 < 2))
             .collect();
         for (component, on) in &changes {
             let mut reply = components.dispatch(change_lights(component, *on)).await;
             let reply = proto::Reply::decode(&reply.pop_back().unwrap()[..]).unwrap();
-            assert_eq!(reply.result, Some(proto::reply::Result::Ok(())), "{}", component);
+            assert_eq!(
+                reply.result,
+                Some(proto::reply::Result::Ok(())),
+                "{}",
+                component
+            );
         }
 
         let mut times = Vec::new();
@@ -351,6 +359,9 @@ right:
             assert_eq!(state.on, *on, "update for {} out of order", component);
             times.push(update.time);
         }
-        assert!(times.windows(2).all(|w| w[0] <= w[1]), "times went backwards");
+        assert!(
+            times.windows(2).all(|w| w[0] <= w[1]),
+            "times went backwards"
+        );
     }
 }

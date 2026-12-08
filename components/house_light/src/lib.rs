@@ -1,16 +1,20 @@
+use async_trait::async_trait;
+use chrono::prelude::*;
+use decide_protocol::{error::DecideError, Component, StateSender};
+use serde::Deserialize;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::{Arc, atomic::{AtomicBool, AtomicU8, Ordering}};
-use std::time::{SystemTime, UNIX_EPOCH};
-use chrono::prelude::*;
-use async_trait::async_trait;
-use serde::Deserialize;
-use thiserror::Error;
-use tokio::{self,
-            time::{Duration, sleep}
+use std::sync::{
+    atomic::{AtomicBool, AtomicU8, Ordering},
+    Arc,
 };
+use std::time::{SystemTime, UNIX_EPOCH};
+use thiserror::Error;
 use tokio::task::JoinHandle;
-use decide_protocol::{StateSender, Component, error::DecideError};
+use tokio::{
+    self,
+    time::{sleep, Duration},
+};
 
 pub mod proto {
     include!(concat!(env!("OUT_DIR"), "/_.rs"));
@@ -18,7 +22,7 @@ pub mod proto {
 
 pub struct HouseLight {
     manual: Arc<AtomicBool>, // true if manual input of brightness
-    dyson: Arc<AtomicBool>, // true if lights governed by sun position at lat/lon
+    dyson: Arc<AtomicBool>,  // true if lights governed by sun position at lat/lon
     brightness: Arc<AtomicU8>,
     daytime: Arc<AtomicBool>,
     interval_sec: u64,
@@ -41,19 +45,30 @@ impl Component for HouseLight {
         let pwm_address: String = String::from("/sys/class/pwm/pwmchip2/pwm1/");
         if !Path::new(&pwm_address).exists() {
             let export_loc = String::from("/sys/class/pwm/pwmchip2/export");
-            fs::write(export_loc.clone(), "1").map_err(|_e| DecideError::Component { source:
-                HouseLightError::WriteError { path: export_loc.clone(), value: "1".to_string() }.into()
-            }).unwrap()
+            fs::write(export_loc.clone(), "1")
+                .map_err(|_e| DecideError::Component {
+                    source: HouseLightError::WriteError {
+                        path: export_loc.clone(),
+                        value: "1".to_string(),
+                    }
+                    .into(),
+                })
+                .unwrap()
         }
         let period = config.period.to_string();
         let configs: Vec<&str> = vec!["period", &period, "polarity", "inversed", "enable", "1"];
         for pair in configs.chunks(2) {
             let write_loc = format!("{}{}", pwm_address, pair[0]);
             fs::write(write_loc.clone(), pair[1])
-                .map_err(|_e| DecideError::Component { source:
-                HouseLightError::WriteError { path: write_loc, value: pair[1].to_string() }.into()
-            }).unwrap()
-        };
+                .map_err(|_e| DecideError::Component {
+                    source: HouseLightError::WriteError {
+                        path: write_loc,
+                        value: pair[1].to_string(),
+                    }
+                    .into(),
+                })
+                .unwrap()
+        }
 
         HouseLight {
             manual: Arc::new(AtomicBool::new(false)),
@@ -68,7 +83,6 @@ impl Component for HouseLight {
     }
 
     async fn init(&mut self, config: Self::Config) {
-
         let manual = self.manual.clone();
         let fake_sun = self.dyson.clone();
         let brightness = self.brightness.clone();
@@ -79,31 +93,48 @@ impl Component for HouseLight {
 
         self.task_handle = Some(tokio::spawn(async move {
             loop {
-                if manual.load(Ordering::Acquire) { // manual brightness setting
+                if manual.load(Ordering::Acquire) {
+                    // manual brightness setting
                     let bt = brightness.load(Ordering::Acquire);
                     let dt = bt > 0;
                     Self::send_state(
-                        &Self::State{ manual: true, dyson: false,
-                                           brightness: bt as i32, daytime: dt },
-                        &sender
+                        &Self::State {
+                            manual: true,
+                            dyson: false,
+                            brightness: bt as i32,
+                            daytime: dt,
+                        },
+                        &sender,
                     );
-                } else { // normal daylight setting
+                } else {
+                    // normal daylight setting
 
-                    let dyson  = fake_sun.load(Ordering::Relaxed);
-                    let altitude = HouseLight::calc_altitude(dyson,
-                                                             config.fake_dawn,
-                                                             config.fake_dusk,
-                                                             config.lat,
-                                                             config.lon);
-                    let new_brightness = HouseLight::calc_brightness(altitude, config.max_brightness);
+                    let dyson = fake_sun.load(Ordering::Relaxed);
+                    let altitude = HouseLight::calc_altitude(
+                        dyson,
+                        config.fake_dawn,
+                        config.fake_dusk,
+                        config.lat,
+                        config.lon,
+                    );
+                    let new_brightness =
+                        HouseLight::calc_brightness(altitude, config.max_brightness);
                     let dt = new_brightness > 0;
                     daytime.store(dt, Ordering::Release);
-                    Self::write_brightness(new_brightness, config.device_path.clone(), config.period);
+                    Self::write_brightness(
+                        new_brightness,
+                        config.device_path.clone(),
+                        config.period,
+                    );
                     brightness.store(new_brightness, Ordering::Relaxed);
                     Self::send_state(
-                        &Self::State{ manual: false, dyson,
-                            brightness: new_brightness as i32, daytime: dt },
-                        &sender
+                        &Self::State {
+                            manual: false,
+                            dyson,
+                            brightness: new_brightness as i32,
+                            daytime: dt,
+                        },
+                        &sender,
                     );
                 }
                 sleep(Duration::from_secs(interval_sec)).await;
@@ -119,30 +150,39 @@ impl Component for HouseLight {
         // Change brightness immediately
         let new_brightness = if state.manual {
             let new_brightness = state.brightness as u8;
-            Self::write_brightness(new_brightness, self.config.device_path.clone(), self.config.period.clone());
+            Self::write_brightness(
+                new_brightness,
+                self.config.device_path.clone(),
+                self.config.period.clone(),
+            );
             self.brightness.store(new_brightness, Ordering::Relaxed);
-	    new_brightness
-
+            new_brightness
         } else {
-            let d  = self.dyson.load(Ordering::Relaxed);
-            let altitude = HouseLight::calc_altitude(d,
-                                                     self.config.fake_dawn,
-                                                     self.config.fake_dusk,
-                                                     self.config.lat,
-                                                     self.config.lon);
+            let d = self.dyson.load(Ordering::Relaxed);
+            let altitude = HouseLight::calc_altitude(
+                d,
+                self.config.fake_dawn,
+                self.config.fake_dusk,
+                self.config.lat,
+                self.config.lon,
+            );
             let new_brightness = HouseLight::calc_brightness(altitude, self.config.max_brightness);
             let dt = new_brightness > 0;
             self.daytime.store(dt, Ordering::Release);
-            Self::write_brightness(new_brightness, self.config.device_path.clone(), self.config.period.clone());
+            Self::write_brightness(
+                new_brightness,
+                self.config.device_path.clone(),
+                self.config.period.clone(),
+            );
             self.brightness.store(new_brightness, Ordering::Relaxed);
-	    new_brightness
+            new_brightness
         };
 
         let new_state = Self::State {
             manual: state.manual,
             dyson: state.dyson,
             brightness: new_brightness as i32,
-            daytime: self.daytime.load(Ordering::Relaxed)
+            daytime: self.daytime.load(Ordering::Relaxed),
         };
         Self::send_state(&new_state, &self.state_sender);
 
@@ -165,7 +205,7 @@ impl Component for HouseLight {
 
     fn get_parameters(&self) -> Self::Params {
         Self::Params {
-            clock_interval_sec: self.interval_sec as i64
+            clock_interval_sec: self.interval_sec as i64,
         }
     }
 
@@ -178,11 +218,14 @@ impl Component for HouseLight {
 }
 
 impl HouseLight {
-
     fn calc_brightness(altitude: f64, max_brightness: u8) -> u8 {
         let x = (altitude.sin() * (max_brightness as f64)).round() as u8;
         //let brightness = max(0.0, x); //trait 'Ord' is not implemented for '{float}'
-        if x > 0 { x } else { 0 }
+        if x > 0 {
+            x
+        } else {
+            0
+        }
     }
     fn calc_altitude(dyson: bool, dawn: f64, dusk: f64, lat: f64, lon: f64) -> f64 {
         if dyson {
@@ -193,10 +236,12 @@ impl HouseLight {
             let y: f64 = (dusk + 24.0 - dawn) % 24.0;
             (x / y) * std::f64::consts::PI
         } else {
-            let now = SystemTime::now().duration_since(UNIX_EPOCH)
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
                 .map_err(|_e| DecideError::Component {
-                    source: HouseLightError::SysTimeError.into()
-                }).unwrap();
+                    source: HouseLightError::SysTimeError.into(),
+                })
+                .unwrap();
             tracing::debug!("fake clock not specified, time is {:?}", now);
             sun::pos(now.as_millis() as i64, lat, lon).altitude
         }
@@ -206,13 +251,20 @@ impl HouseLight {
         let path = fs::canonicalize(PathBuf::from(pwm_path.clone()))
             .map_err(|_e| DecideError::Component {
                 source: HouseLightError::InvalidFs {
-                    requested: pwm_path.clone()}.into()
-            }).unwrap();
+                    requested: pwm_path.clone(),
+                }
+                .into(),
+            })
+            .unwrap();
         fs::write(path.clone(), duty_cycle.to_string())
             .map_err(|_e| DecideError::Component {
                 source: HouseLightError::WriteError {
-                    path: pwm_path.clone(), value: duty_cycle.to_string() }.into()
-            }).unwrap();
+                    path: pwm_path.clone(),
+                    value: duty_cycle.to_string(),
+                }
+                .into(),
+            })
+            .unwrap();
         tracing::info!("house light brightness set to {:?} ", new_brightness);
     }
 }
@@ -225,15 +277,15 @@ pub struct Config {
     fake_dusk: f64,
     lat: f64,
     lon: f64,
-    max_brightness: u8 //255
+    max_brightness: u8, //255
 }
 
 #[derive(Error, Debug)]
 pub enum HouseLightError {
     #[error("could not find file for writing brightness value: {requested:?}")]
-    InvalidFs{requested: String},
+    InvalidFs { requested: String },
     #[error("could not write value {value:?} to file {path:?}")]
-    WriteError{path: String, value: String},
+    WriteError { path: String, value: String },
     #[error("could not acquire Unix-Epoch time from system")]
-    SysTimeError
+    SysTimeError,
 }
