@@ -375,7 +375,10 @@ mod tests {
             format!("max-age={}", MAX_AGE).as_bytes()
         );
         assert_eq!(header(request.headers, "hostname"), b"bbb-test");
-        assert_eq!(header(request.headers, "server"), identity.server.as_bytes());
+        assert_eq!(
+            header(request.headers, "server"),
+            identity.server.as_bytes()
+        );
 
         let byebye = byebye_message(&identity);
         let mut headers = [httparse::EMPTY_HEADER; 16];
@@ -392,6 +395,9 @@ mod tests {
         assert_eq!(header(response.headers, "st"), SERVICE_TYPE.as_bytes());
         assert_eq!(header(response.headers, "usn"), usn.as_bytes());
         assert_eq!(header(response.headers, "hostname"), b"bbb-test");
-        assert_eq!(header(response.headers, "server"), identity.server.as_bytes());
+        assert_eq!(
+            header(response.headers, "server"),
+            identity.server.as_bytes()
+        );
     }
 }
