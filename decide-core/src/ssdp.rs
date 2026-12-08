@@ -5,6 +5,10 @@
 //! and answers `ssdp:discover` searches for its service type. Monitors such as
 //! `birbsitter` use these to keep track of which controllers are running.
 //!
+//! Each `ssdp:alive` and search reply names the controller's host in a `HOSTNAME`
+//! header and its build in the standard `SERVER` header, so people can tell which
+//! box and which version a monitor is reporting on.
+//!
 //! A controller that shuts down cleanly sends `ssdp:byebye`. One that fails sends
 //! nothing, so its advertisement expires and monitors can report the failure.
 use anyhow::Context;
@@ -66,9 +70,49 @@ impl Interface {
     }
 }
 
+/// How the controller identifies itself in SSDP messages.
+#[derive(Debug, Clone)]
+struct Identity {
+    /// Unique and stable, so monitors use it as the key for each controller.
+    usn: String,
+    /// For people: the host the controller runs on.
+    hostname: String,
+    /// `OS/version UPnP/1.1 product/version`, as UPnP specifies.
+    server: String,
+}
+
+impl Identity {
+    fn new(interface: &Interface) -> anyhow::Result<Self> {
+        let hostname = nix::unistd::gethostname().context("could not get the hostname")?;
+        let os = nix::sys::utsname::uname().context("could not get the OS version")?;
+        Ok(Self {
+            usn: interface.usn(),
+            hostname: header_value(&hostname.to_string_lossy()),
+            server: header_value(&format!(
+                "{}/{} UPnP/1.1 decide-core/{}",
+                os.sysname().to_string_lossy(),
+                os.release().to_string_lossy(),
+                version(),
+            )),
+        })
+    }
+}
+
+/// The controller's version, with the commit it was built from as build metadata.
+fn version() -> String {
+    let sha = env!("VERGEN_GIT_SHA");
+    let short = sha.get(..7).unwrap_or(sha);
+    format!("{}+{}", env!("CARGO_PKG_VERSION"), short)
+}
+
+/// Removes characters that would break the message, such as line breaks.
+fn header_value(value: &str) -> String {
+    value.chars().filter(|c| !c.is_control()).collect()
+}
+
 /// Advertises the controller until stopped.
 pub struct Advertiser {
-    interface: Interface,
+    identity: Identity,
     stop: CancellationToken,
     responder: JoinHandle<()>,
     notifier: JoinHandle<UdpSocket>,
@@ -78,6 +122,7 @@ impl Advertiser {
     /// Opens the SSDP sockets on `interface` and starts announcing the controller
     /// and answering searches. Must be called from within a tokio runtime.
     pub fn start(interface: Interface) -> anyhow::Result<Self> {
+        let identity = Identity::new(&interface)?;
         let search_sock =
             join_multicast(interface.addr).context("could not join the SSDP multicast group")?;
         let notify_sock = notify_socket(interface.addr)
@@ -85,22 +130,20 @@ impl Advertiser {
         let stop = CancellationToken::new();
         let responder = tokio::spawn(answer_searches(
             search_sock,
-            search_reply(&interface.usn()),
+            search_reply(&identity),
             stop.clone(),
         ));
         let notifier = tokio::spawn(notify_alive(
             notify_sock,
-            alive_message(&interface.usn()),
+            alive_message(&identity),
             stop.clone(),
         ));
         info!(
-            "advertising on {} ({}) as {}",
-            interface.addr,
-            interface.mac,
-            interface.usn()
+            "advertising {} on {} ({}) as {}, server {}",
+            identity.hostname, interface.addr, interface.mac, identity.usn, identity.server
         );
         Ok(Self {
-            interface,
+            identity,
             stop,
             responder,
             notifier,
@@ -118,7 +161,7 @@ impl Advertiser {
             return;
         };
         match sock
-            .send_to(&byebye_message(&self.interface.usn()), SSDP_ADDR)
+            .send_to(&byebye_message(&self.identity), SSDP_ADDR)
             .await
         {
             Ok(_) => info!("sent ssdp:byebye"),
@@ -220,29 +263,31 @@ fn is_search(data: &[u8]) -> bool {
         && (st == Some(SERVICE_TYPE.as_bytes()) || st == Some(b"ssdp:all"))
 }
 
-fn search_reply(usn: &str) -> Vec<u8> {
+fn search_reply(identity: &Identity) -> Vec<u8> {
     format!(
-        "HTTP/1.1 200 OK\r\nST: {}\r\nUSN: {}\r\nCache-Control: max-age={}\r\n\r\n",
-        SERVICE_TYPE, usn, MAX_AGE,
+        "HTTP/1.1 200 OK\r\nST: {}\r\nUSN: {}\r\nCache-Control: max-age={}\r\nSERVER: {}\r\nHOSTNAME: {}\r\n\r\n",
+        SERVICE_TYPE, identity.usn, MAX_AGE, identity.server, identity.hostname,
     )
     .into_bytes()
 }
 
-fn alive_message(usn: &str) -> Vec<u8> {
+fn alive_message(identity: &Identity) -> Vec<u8> {
     format!(
-        "NOTIFY * HTTP/1.1\r\nHost: {}\r\nCache-Control: max-age={}\r\nNT: {}\r\nNTS: ssdp:alive\r\nUSN: {}\r\n\r\n",
+        "NOTIFY * HTTP/1.1\r\nHost: {}\r\nCache-Control: max-age={}\r\nNT: {}\r\nNTS: ssdp:alive\r\nUSN: {}\r\nSERVER: {}\r\nHOSTNAME: {}\r\n\r\n",
         SSDP_ADDR,
         MAX_AGE,
         SERVICE_TYPE,
-        usn,
+        identity.usn,
+        identity.server,
+        identity.hostname,
     )
     .into_bytes()
 }
 
-fn byebye_message(usn: &str) -> Vec<u8> {
+fn byebye_message(identity: &Identity) -> Vec<u8> {
     format!(
         "NOTIFY * HTTP/1.1\r\nHost: {}\r\nNT: {}\r\nNTS: ssdp:byebye\r\nUSN: {}\r\n\r\n",
-        SSDP_ADDR, SERVICE_TYPE, usn,
+        SSDP_ADDR, SERVICE_TYPE, identity.usn,
     )
     .into_bytes()
 }
@@ -280,6 +325,22 @@ mod tests {
     }
 
     #[test]
+    fn version_includes_the_commit() {
+        let version = version();
+        let (package, commit) = version.split_once('+').expect("version has build metadata");
+        assert_eq!(package, env!("CARGO_PKG_VERSION"));
+        assert!(env!("VERGEN_GIT_SHA").starts_with(commit));
+    }
+
+    #[test]
+    fn header_values_cannot_break_the_message() {
+        assert_eq!(
+            header_value("bbb-01\r\nNTS: ssdp:byebye"),
+            "bbb-01NTS: ssdp:byebye"
+        );
+    }
+
+    #[test]
     fn max_age_allows_a_lost_notification() {
         assert!(Duration::from_secs(MAX_AGE) > NOTIFY_INTERVAL * 2);
     }
@@ -294,9 +355,14 @@ mod tests {
 
     #[test]
     fn messages_identify_the_controller() {
-        let usn = "uuid:12:34:56:78:9a:bc";
+        let identity = Identity {
+            usn: "uuid:12:34:56:78:9a:bc".into(),
+            hostname: "bbb-test".into(),
+            server: "Linux/6.1.83 UPnP/1.1 decide-core/1.1.0+5c195bb".into(),
+        };
+        let usn = &identity.usn;
 
-        let alive = alive_message(usn);
+        let alive = alive_message(&identity);
         let mut headers = [httparse::EMPTY_HEADER; 16];
         let mut request = httparse::Request::new(&mut headers);
         request.parse(&alive).unwrap();
@@ -308,20 +374,24 @@ mod tests {
             header(request.headers, "cache-control"),
             format!("max-age={}", MAX_AGE).as_bytes()
         );
+        assert_eq!(header(request.headers, "hostname"), b"bbb-test");
+        assert_eq!(header(request.headers, "server"), identity.server.as_bytes());
 
-        let byebye = byebye_message(usn);
+        let byebye = byebye_message(&identity);
         let mut headers = [httparse::EMPTY_HEADER; 16];
         let mut request = httparse::Request::new(&mut headers);
         request.parse(&byebye).unwrap();
         assert_eq!(header(request.headers, "nts"), b"ssdp:byebye");
         assert_eq!(header(request.headers, "usn"), usn.as_bytes());
 
-        let reply = search_reply(usn);
+        let reply = search_reply(&identity);
         let mut headers = [httparse::EMPTY_HEADER; 16];
         let mut response = httparse::Response::new(&mut headers);
         response.parse(&reply).unwrap();
         assert_eq!(response.code, Some(200));
         assert_eq!(header(response.headers, "st"), SERVICE_TYPE.as_bytes());
         assert_eq!(header(response.headers, "usn"), usn.as_bytes());
+        assert_eq!(header(response.headers, "hostname"), b"bbb-test");
+        assert_eq!(header(response.headers, "server"), identity.server.as_bytes());
     }
 }
