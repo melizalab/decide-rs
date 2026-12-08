@@ -17,6 +17,8 @@ Since this workspace only contains a single binary crate, `decide-core`, you can
 
 Stop the controller with Ctrl-C or SIGTERM (e.g., `systemctl stop`). It stops accepting requests, shuts down each component, and exits. A second signal exits immediately without waiting for components.
 
+To advertise the controller on the local network, start it with `--ssdp`. It then announces itself with SSDP every 30 seconds and answers discovery requests, so monitors such as `birbsitter` can track it. It uses the first non-loopback interface; choose another with `--ssdp-interface <name>`. When the controller stops cleanly, it sends `ssdp:byebye`. When it fails, it sends nothing, so its advertisement expires and monitors can report the failure.
+
 To compile for a specific architecture (Beaglebone Black, in our case), use `cross` (requires `docker` or `podman`):
 ```bash
 cargo install cross

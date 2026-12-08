@@ -47,6 +47,7 @@ mod components;
 use components::ComponentKind;
 
 pub mod run;
+pub mod ssdp;
 
 /// How long each component has to finish shutting down before its worker is aborted.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
