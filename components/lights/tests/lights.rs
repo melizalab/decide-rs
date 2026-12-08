@@ -28,9 +28,8 @@ fn decide() -> Runtime {
     let runtime = Runtime::new().expect("create lights server runtime");
     let server = {
         let _guard = runtime.enter();
-        let (components, state_stream) =
-            ComponentCollection::from_reader(CONFIG).expect("load lights fixture");
-        run::launch_decide(components, state_stream, CancellationToken::new())
+        let components = ComponentCollection::from_reader(CONFIG).expect("load lights fixture");
+        run::launch_decide(components, CancellationToken::new())
     };
     runtime.spawn(async {
         server.await.expect("lights server failed");

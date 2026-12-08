@@ -24,14 +24,10 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(15);
 static PORTS: Mutex<()> = Mutex::const_new(());
 
 fn start_controller() -> (CancellationToken, JoinHandle<anyhow::Result<()>>) {
-    let (components, state_stream) =
+    let components =
         ComponentCollection::from_reader(CONFIG.as_bytes()).expect("load test config");
     let shutdown = CancellationToken::new();
-    let controller = tokio::spawn(run::launch_decide(
-        components,
-        state_stream,
-        shutdown.clone(),
-    ));
+    let controller = tokio::spawn(run::launch_decide(components, shutdown.clone()));
     (shutdown, controller)
 }
 

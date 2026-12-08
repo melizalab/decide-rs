@@ -94,6 +94,8 @@ message Pub {
 }
 ```
 
+`time` is when the component reported the change, with the full resolution of the controller's clock. State changes from all components are published in the order they were reported. When the `controller` shuts down, it publishes the changes that components report while shutting down before it closes the PUB socket.
+
 #### Log messages
 
 Operational messages are published under the topic `log/level`, where `level` is one of the following values: `error`, `warning`, `info`, or `debug`. The payload of the message must comprise a UTF-8 encoded string with the cause of the logging event.

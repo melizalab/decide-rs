@@ -21,9 +21,8 @@ use decide_protocol::{
     Request, RequestType, Result, StateSender, StateUpdate,
 };
 use directories::ProjectDirs;
-use futures::{future, Stream, StreamExt};
+use futures::future;
 use prost::Message;
-use prost_types::Timestamp;
 use serde::Deserialize;
 use serde_value::Value;
 use sha3::{digest::Update, Digest, Sha3_256};
@@ -36,7 +35,6 @@ use tokio::{
     task::JoinHandle,
     time::timeout,
 };
-use tokio_stream::wrappers::UnboundedReceiverStream;
 #[macro_use]
 extern crate tracing;
 use tracing::instrument;
@@ -64,6 +62,9 @@ pub struct ComponentCollection {
     components: HashMap<ComponentName, ComponentWorker>,
     locked: bool,
     config_id: String,
+    /// The receiving end of every component's `StateSender`, until the publisher
+    /// takes it.
+    state_updates: Option<mpsc::UnboundedReceiver<StateUpdate>>,
 }
 
 #[derive(Deserialize, Debug)]
@@ -77,7 +78,7 @@ struct ComponentsConfigItem {
 
 impl ComponentCollection {
     #[instrument]
-    pub fn new() -> anyhow::Result<(Self, impl Stream<Item = Multipart>)> {
+    pub fn new() -> anyhow::Result<Self> {
         let config_file = ProjectDirs::from("org", "meliza", "decide")
             .ok_or(ControllerError::NoConfigDir)?
             .config_dir()
@@ -91,7 +92,7 @@ impl ComponentCollection {
 
     pub fn from_reader<T: Read>(
         mut config_reader: T,
-    ) -> anyhow::Result<(Self, impl Stream<Item = Multipart>)> {
+    ) -> anyhow::Result<Self> {
         let mut file_buf: Vec<u8> = Vec::new();
         config_reader
             .read_to_end(&mut file_buf)
@@ -137,15 +138,17 @@ impl ComponentCollection {
             })
             .collect::<anyhow::Result<HashMap<_, _>>>()?;
         debug!("components initialized");
-        let pub_stream = build_pub_stream(UnboundedReceiverStream::new(updates_rx));
-        Ok((
-            ComponentCollection {
-                components,
-                config_id,
-                locked: false,
-            },
-            pub_stream,
-        ))
+        Ok(ComponentCollection {
+            components,
+            config_id,
+            locked: false,
+            state_updates: Some(updates_rx),
+        })
+    }
+
+    /// Takes the queue of state updates that components send, for the publisher.
+    pub(crate) fn take_state_updates(&mut self) -> Option<mpsc::UnboundedReceiver<StateUpdate>> {
+        self.state_updates.take()
     }
 
     pub async fn dispatch(&mut self, mut request: Multipart) -> Multipart {
@@ -287,17 +290,6 @@ async fn execute(
     .into())
 }
 
-fn build_pub_stream(updates: UnboundedReceiverStream<StateUpdate>) -> impl Stream<Item = Multipart> {
-    updates.map(|update| {
-        let topic = String::from("state/") + &update.component.0;
-        let pub_message = proto::Pub {
-            state: Some(update.state),
-            time: Some(Timestamp::from(update.time)),
-        };
-        Multipart::from(vec![topic.as_bytes(), &pub_message.encode_to_vec()[..]])
-    })
-}
-
 #[cfg(all(test, feature = "dummy-mode"))]
 mod tests {
     use super::*;
@@ -335,10 +327,10 @@ right:
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn state_changes_are_published_in_order() {
-        let (mut components, pubs) =
+    async fn state_changes_are_queued_in_order() {
+        let mut components =
             ComponentCollection::from_reader(CONFIG.as_bytes()).expect("load test config");
-        let mut pubs = Box::pin(pubs);
+        let mut updates = components.take_state_updates().expect("updates not taken yet");
         let changes: Vec<(&str, bool)> = (0..20)
             .map(|i| (if i % 2 == 0 { "left" } else { "right" }, i % 4 < 2))
             .collect();
@@ -350,21 +342,15 @@ right:
 
         let mut times = Vec::new();
         for (component, on) in &changes {
-            let message = timeout(Duration::from_secs(1), pubs.next())
+            let update = timeout(Duration::from_secs(1), updates.recv())
                 .await
                 .expect("no update within 1 s")
                 .expect("an update for each change");
-            let topic = std::str::from_utf8(&message[0]).unwrap();
-            assert_eq!(topic, format!("state/{}", component));
-            let pub_message = proto::Pub::decode(&message[1][..]).unwrap();
-            let state = pub_message.state.expect("pub has a state");
-            let state = lights::proto::State::decode(&state.value[..]).unwrap();
+            assert_eq!(update.component, ComponentName::from(*component));
+            let state = lights::proto::State::decode(&update.state.value[..]).unwrap();
             assert_eq!(state.on, *on, "update for {} out of order", component);
-            let time = pub_message.time.expect("pub has a time");
-            times.push((time.seconds, time.nanos));
+            times.push(update.time);
         }
         assert!(times.windows(2).all(|w| w[0] <= w[1]), "times went backwards");
-        // Whole-second times would have every nanos field zero.
-        assert!(times.iter().any(|&(_, nanos)| nanos != 0), "times are truncated");
     }
 }
