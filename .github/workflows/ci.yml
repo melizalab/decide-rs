@@ -37,7 +37,7 @@ jobs:
         run: cargo test --locked --workspace --features decide-core/dummy-mode
 
   lint:
-    name: Format and clippy (report only)
+    name: Format and clippy
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -51,10 +51,9 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
-      # Report-only until the existing code is cleaned up; remove continue-on-error to enforce.
       - name: rustfmt
-        continue-on-error: true
         run: cargo fmt --all --check
+      # Report-only until the existing warnings are fixed; remove continue-on-error to enforce.
       - name: clippy
         continue-on-error: true
         run: cargo clippy --locked --workspace --all-targets --features decide-core/dummy-mode

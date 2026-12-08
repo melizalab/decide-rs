@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use decide_protocol::{StateSender, error::DecideError, Component};
+use decide_protocol::{error::DecideError, Component, StateSender};
 use serde::Deserialize;
 use std::sync::{
     atomic::{AtomicBool, Ordering},

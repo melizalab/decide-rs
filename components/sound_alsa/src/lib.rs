@@ -1,16 +1,14 @@
 use std::collections::HashMap;
 use std::ffi::OsString;
-use std::sync::{Arc, mpsc as std_mpsc, Mutex};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{mpsc as std_mpsc, Arc, Mutex};
 use std::thread;
 
-use alsa::{Direction, pcm::PCM};
+use crate::tasklets::PlaybackError;
+use alsa::{pcm::PCM, Direction};
 use async_trait::async_trait;
 use atomic_wait::{wait, wake_all};
-use decide_protocol::{StateSender, Component,
-                      error::DecideError
-};
-use crate::tasklets::PlaybackError;
+use decide_protocol::{error::DecideError, Component, StateSender};
 
 mod tasklets;
 
@@ -25,7 +23,7 @@ pub struct AlsaPlayback {
     playback_queue: Arc<Mutex<HashMap<OsString, (Vec<i16>, u32)>>>,
     state_sender: StateSender,
     import_switch: Arc<AtomicU32>,
-    shutdown: Option<(std::thread::JoinHandle<()>,std_mpsc::Sender<bool>)>,
+    shutdown: Option<(std::thread::JoinHandle<()>, std_mpsc::Sender<bool>)>,
 }
 
 #[async_trait]
@@ -37,8 +35,7 @@ impl Component for AlsaPlayback {
     const PARAMS_TYPE_URL: &'static str = "type.googleapis.com/SaParams";
 
     fn new(_config: Self::Config, state_sender: StateSender) -> Self {
-
-        AlsaPlayback{
+        AlsaPlayback {
             audio_id: Arc::new(Mutex::new(String::from("None"))),
             conf_path: Arc::new(Mutex::new(String::from("None"))),
             audio_count: Arc::new(AtomicU32::new(0)),
@@ -65,56 +62,90 @@ impl Component for AlsaPlayback {
         let (sd_tx, sd_rx) = std_mpsc::channel();
 
         self.channels = match config.channels {
-            1 => {false}
-            2 => {true}
+            1 => false,
+            2 => true,
             _ => {
-                tracing::error!("invalid number of audio channels specified in config {:?}", config.channels);
+                tracing::error!(
+                    "invalid number of audio channels specified in config {:?}",
+                    config.channels
+                );
                 false
             }
         };
-        self.sample_rate.store(config.sample_rate, Ordering::Release);
+        self.sample_rate
+            .store(config.sample_rate, Ordering::Release);
         //playback thread
         let handle = thread::spawn(move || {
             let audio_dev = PCM::new(&config.audio_device.clone(), Direction::Playback, false)
-                .map_err(|_e| DecideError::Component { source:
-                    PlaybackError::HardwareSetupError {tag: "PCM initialization".to_string()}.into()
-                }).unwrap();
-            tracing::debug!("sound-alsa - pcm device created on {:?}", config.audio_device.clone());
+                .map_err(|_e| DecideError::Component {
+                    source: PlaybackError::HardwareSetupError {
+                        tag: "PCM initialization".to_string(),
+                    }
+                    .into(),
+                })
+                .unwrap();
+            tracing::debug!(
+                "sound-alsa - pcm device created on {:?}",
+                config.audio_device.clone()
+            );
             tasklets::get_hw_config(&audio_dev, &config).unwrap();
 
             let mixer = alsa::mixer::Mixer::new(&config.card.clone(), false)
-                .map_err(|_e| DecideError::Component { source:
-                    PlaybackError::SoftwareSetupError {tag: "mixer initialization".to_string()}.into()
-                }).unwrap();
+                .map_err(|_e| DecideError::Component {
+                    source: PlaybackError::SoftwareSetupError {
+                        tag: "mixer initialization".to_string(),
+                    }
+                    .into(),
+                })
+                .unwrap();
             let selem_id = alsa::mixer::SelemId::new("PCM", 0);
-            let selem = mixer.find_selem(&selem_id).ok_or_else(|| {
-                format!(
-                    "Couldn't find selem with name '{}'.",
-                    selem_id.get_name().unwrap_or("unnamed")
-                )
-            }).unwrap();
-            selem.set_playback_volume_range(0, 100)
-                .map_err(|_e| DecideError::Component { source:
-                    PlaybackError::SoftwareSetupError {tag: "volume range".to_string()}.into()
-                }).unwrap();
-            selem.set_playback_volume_all(config.volume as i64)
-                .map_err(|_e| DecideError::Component { source:
-                    PlaybackError::SoftwareSetupError {tag: "volume".to_string()}.into()
-                }).unwrap();
+            let selem = mixer
+                .find_selem(&selem_id)
+                .ok_or_else(|| {
+                    format!(
+                        "Couldn't find selem with name '{}'.",
+                        selem_id.get_name().unwrap_or("unnamed")
+                    )
+                })
+                .unwrap();
+            selem
+                .set_playback_volume_range(0, 100)
+                .map_err(|_e| DecideError::Component {
+                    source: PlaybackError::SoftwareSetupError {
+                        tag: "volume range".to_string(),
+                    }
+                    .into(),
+                })
+                .unwrap();
+            selem
+                .set_playback_volume_all(config.volume as i64)
+                .map_err(|_e| DecideError::Component {
+                    source: PlaybackError::SoftwareSetupError {
+                        tag: "volume".to_string(),
+                    }
+                    .into(),
+                })
+                .unwrap();
             drop(mixer);
 
             // let mut mmap = audio_dev.direct_mmap_playback::<i16>();
-            let mut io = audio_dev.io_i16()
-                .map_err(|_e| DecideError::Component { source:
-                    PlaybackError::SoftwareSetupError {tag: "IO: 16bit".to_string()}.into()
-                }).unwrap();
+            let mut io = audio_dev
+                .io_i16()
+                .map_err(|_e| DecideError::Component {
+                    source: PlaybackError::SoftwareSetupError {
+                        tag: "IO: 16bit".to_string(),
+                    }
+                    .into(),
+                })
+                .unwrap();
 
             'stim: loop {
                 // Check shutdown
                 if sd_rx.try_recv().unwrap_err() == std_mpsc::TryRecvError::Disconnected {
                     audio_dev.drain().expect("Draining PCM for shutdown.");
                     audio_dev.drop().expect("Dropping PCM for shutdown");
-                    break};
+                    break;
+                };
 
                 // block & await completion of import - change to 0
                 wait(&import_switch2, 1);
@@ -122,19 +153,31 @@ impl Component for AlsaPlayback {
                 // Block and await playback change to 1
                 wait(&playback, 0);
                 tracing::info!("sound-alsa: starting playback!");
-                let stim = audio_id.lock()
-                    .map_err(|_e| DecideError::Component {source:
-                        PlaybackError::PlaybackMemoryError {tag: "stimulus id lock".to_string()}.into()
-                    }).unwrap();
+                let stim = audio_id
+                    .lock()
+                    .map_err(|_e| DecideError::Component {
+                        source: PlaybackError::PlaybackMemoryError {
+                            tag: "stimulus id lock".to_string(),
+                        }
+                        .into(),
+                    })
+                    .unwrap();
                 let stim_name = OsString::from(stim.clone());
-                let stim_queue = queue.lock()
-                    .map_err(|_e| DecideError::Component {source:
-                        PlaybackError::PlaybackMemoryError {tag: "playback queue lock".to_string()}.into()
-                    }).unwrap();
-                let data = stim_queue.get(&*stim_name)
-                    .ok_or( DecideError::Component { source:
-                        PlaybackError::StimulusMissing {name: stim.clone()}.into()
-                    }).unwrap();
+                let stim_queue = queue
+                    .lock()
+                    .map_err(|_e| DecideError::Component {
+                        source: PlaybackError::PlaybackMemoryError {
+                            tag: "playback queue lock".to_string(),
+                        }
+                        .into(),
+                    })
+                    .unwrap();
+                let data = stim_queue
+                    .get(&*stim_name)
+                    .ok_or(DecideError::Component {
+                        source: PlaybackError::StimulusMissing { name: stim.clone() }.into(),
+                    })
+                    .unwrap();
 
                 let frame_count = data.1.clone();
                 frames.store(frame_count.clone(), Ordering::Release);
@@ -143,31 +186,44 @@ impl Component for AlsaPlayback {
                     &Self::State {
                         audio_id: stim_name.clone().into_string().unwrap(),
                         playback: true,
-                        frame_count: frame_count.clone() },
-                    &sender
+                        frame_count: frame_count.clone(),
+                    },
+                    &sender,
                 );
                 match audio_dev.prepare() {
                     Ok(n) => n,
                     Err(e) => {
-                        tracing::warn!("sound-alsa failed to prepare for playback\
-                                        , recovering from {:?}", e);
-                        audio_dev.recover(e.errno() as std::os::raw::c_int, true)
-                            .map_err(|_e| DecideError::Component {source:
-                                PlaybackError::PlaybackError {tag: "recover".to_string()}.into()
-                            }).unwrap();
+                        tracing::warn!(
+                            "sound-alsa failed to prepare for playback\
+                                        , recovering from {:?}",
+                            e
+                        );
+                        audio_dev
+                            .recover(e.errno() as std::os::raw::c_int, true)
+                            .map_err(|_e| DecideError::Component {
+                                source: PlaybackError::PlaybackError {
+                                    tag: "recover".to_string(),
+                                }
+                                .into(),
+                            })
+                            .unwrap();
                     }
                 }
-                if !tasklets::playback_io(&audio_dev, &mut io, &data.0,
-                                          frame_count, &playback).unwrap() {
-                    continue 'stim
+                if !tasklets::playback_io(&audio_dev, &mut io, &data.0, frame_count, &playback)
+                    .unwrap()
+                {
+                    continue 'stim;
                 }
                 tracing::info!("sound-alsa: playback complete!");
                 // playback finished without interruption. Send info about completed stim
-                Self::send_state(&Self::State {
-                    audio_id: stim_name.clone().into_string().unwrap(),
-                    playback: false,
-                    frame_count: frame_count.clone()
-                }, &sender);
+                Self::send_state(
+                    &Self::State {
+                        audio_id: stim_name.clone().into_string().unwrap(),
+                        playback: false,
+                        frame_count: frame_count.clone(),
+                    },
+                    &sender,
+                );
                 playback.store(0, Ordering::Release);
                 //audio_dev.drop().unwrap();
             }
@@ -179,26 +235,36 @@ impl Component for AlsaPlayback {
     fn change_state(&mut self, state: Self::State) -> decide_protocol::Result<()> {
         let current_pb = self.playback.load(Ordering::Acquire);
         //compare sent playback control signal against current control
-        match state.playback  {
+        match state.playback {
             true => {
                 match current_pb {
-                    1 => {tracing::error!("Requested stim while already playing. Send next or stop first.")}
+                    1 => {
+                        tracing::error!(
+                            "Requested stim while already playing. Send next or stop first."
+                        )
+                    }
                     0 => {
-                        let mut audio_id = self.audio_id.lock()
-                            .map_err(|_e| DecideError::Component {source:
-                                PlaybackError::PlaybackMemoryError {tag: "stimulus id lock".to_string()}.into()
+                        let mut audio_id =
+                            self.audio_id.lock().map_err(|_e| DecideError::Component {
+                                source: PlaybackError::PlaybackMemoryError {
+                                    tag: "stimulus id lock".to_string(),
+                                }
+                                .into(),
                             })?; // this will block if playback is underway
                         *audio_id = state.audio_id;
                         self.playback.store(1, Ordering::Release);
                         let pb = self.playback.as_ref();
                         wake_all(pb);
                     }
-                    _ => {tracing::error!("Invalid Playback value detected {:?}", current_pb)}
+                    _ => {
+                        tracing::error!("Invalid Playback value detected {:?}", current_pb)
+                    }
                 }
             }
             false => {
                 match current_pb {
-                    1 => { // playback requested interruption
+                    1 => {
+                        // playback requested interruption
                         self.playback.store(0, Ordering::Release);
                         tracing::debug!("sound-alsa requested interrupt.");
                     }
@@ -210,7 +276,12 @@ impl Component for AlsaPlayback {
                         //     frame_count: frame_count.clone()
                         // }, &sender);
                     }
-                    _ => {tracing::error!("sound-alsa invalid playback value detected {:?}", current_pb)}
+                    _ => {
+                        tracing::error!(
+                            "sound-alsa invalid playback value detected {:?}",
+                            current_pb
+                        )
+                    }
                 }
             }
         };
@@ -224,52 +295,92 @@ impl Component for AlsaPlayback {
         self.playback.store(0, Ordering::Release);
 
         //import
-        let current_conf: String = self.conf_path.lock()
-            .map_err(|_e| DecideError::Component {source:
-                PlaybackError::PlaybackMemoryError {tag: "config path lock".to_string()}.into()
-            })?.drain(..).collect();
+        let current_conf: String = self
+            .conf_path
+            .lock()
+            .map_err(|_e| DecideError::Component {
+                source: PlaybackError::PlaybackMemoryError {
+                    tag: "config path lock".to_string(),
+                }
+                .into(),
+            })?
+            .drain(..)
+            .collect();
 
-        tracing::info!("sound-alsa current config file :{:?}, provided config file {:?}",
-            current_conf.clone(), params.conf_path);
+        tracing::info!(
+            "sound-alsa current config file :{:?}, provided config file {:?}",
+            current_conf.clone(),
+            params.conf_path
+        );
 
         if params.conf_path != current_conf {
-            let mut stim_queue = self.playback_queue.lock()
-                .map_err(|_e| DecideError::Component {source:
-                    PlaybackError::PlaybackMemoryError {tag: "stimulus queue lock".to_string()}.into()
-                })?; // this will block if playback is underway
+            let mut stim_queue =
+                self.playback_queue
+                    .lock()
+                    .map_err(|_e| DecideError::Component {
+                        source: PlaybackError::PlaybackMemoryError {
+                            tag: "stimulus queue lock".to_string(),
+                        }
+                        .into(),
+                    })?; // this will block if playback is underway
             stim_queue.clear();
             std::mem::drop(stim_queue);
             self.import_switch.store(1, Ordering::Release);
             let import_switch = self.import_switch.clone();
             let queue = self.playback_queue.clone();
-            let mut current_conf = self.conf_path.lock()
-                .map_err(|_e| DecideError::Component {source:
-                    PlaybackError::PlaybackMemoryError {tag: "config path lock".to_string()}.into()
-                })?; // this will block if playback is underway
+            let mut current_conf = self.conf_path.lock().map_err(|_e| DecideError::Component {
+                source: PlaybackError::PlaybackMemoryError {
+                    tag: "config path lock".to_string(),
+                }
+                .into(),
+            })?; // this will block if playback is underway
             *current_conf = params.conf_path.clone();
-            tasklets::import_audio(import_switch, queue, self.channels.clone(),
-                                   params.conf_path,self.audio_count.clone())
+            tasklets::import_audio(
+                import_switch,
+                queue,
+                self.channels.clone(),
+                params.conf_path,
+                self.audio_count.clone(),
+            )
         };
         Ok(())
     }
 
     fn get_state(&self) -> Self::State {
         Self::State {
-            audio_id: self.audio_id.lock()
-                .map_err(|_e| DecideError::Component {source:
-                    PlaybackError::PlaybackMemoryError {tag: "stimulus id lock".to_string()}.into()
-                }).unwrap().clone(),
-            playback: if self.playback.load(Ordering::Acquire)==1 {true} else {false},
+            audio_id: self
+                .audio_id
+                .lock()
+                .map_err(|_e| DecideError::Component {
+                    source: PlaybackError::PlaybackMemoryError {
+                        tag: "stimulus id lock".to_string(),
+                    }
+                    .into(),
+                })
+                .unwrap()
+                .clone(),
+            playback: if self.playback.load(Ordering::Acquire) == 1 {
+                true
+            } else {
+                false
+            },
             frame_count: self.frames.load(Ordering::Acquire),
         }
     }
 
     fn get_parameters(&self) -> Self::Params {
         Self::Params {
-            conf_path: self.conf_path.lock()
-                .map_err(|_e| DecideError::Component {source:
-                    PlaybackError::PlaybackMemoryError {tag: "config path lock".to_string()}.into()
-                }).unwrap().clone(),
+            conf_path: self
+                .conf_path
+                .lock()
+                .map_err(|_e| DecideError::Component {
+                    source: PlaybackError::PlaybackMemoryError {
+                        tag: "config path lock".to_string(),
+                    }
+                    .into(),
+                })
+                .unwrap()
+                .clone(),
             audio_count: self.audio_count.load(Ordering::Relaxed),
             sample_rate: self.sample_rate.load(Ordering::Relaxed),
         }

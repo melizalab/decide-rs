@@ -195,7 +195,9 @@ mod tests {
         // Like a component that sends while shutting down, after the publisher
         // was told to stop but before it got to the updates.
         stop.cancel();
-        publish_updates(rx, stop, sink).await.expect("publisher succeeded");
+        publish_updates(rx, stop, sink)
+            .await
+            .expect("publisher succeeded");
         // The publisher has stopped, so this update is dropped.
         sender.send(state(9));
 

@@ -1,17 +1,14 @@
 use async_trait::async_trait;
-use decide_protocol::{StateSender, error::DecideError,
-                      Component};
-use gpio_cdev::{Chip, AsyncLineEventHandle,
-                EventRequestFlags, EventType,
-                LineRequestFlags};
+use decide_protocol::{error::DecideError, Component, StateSender};
 use futures::stream::StreamExt;
+use gpio_cdev::{AsyncLineEventHandle, Chip, EventRequestFlags, EventType, LineRequestFlags};
 use serde::Deserialize;
 use thiserror::Error;
-use tokio::{self, time::{Duration}, task::JoinHandle};
+use tokio::{self, task::JoinHandle, time::Duration};
 
 pub struct GpioSwitch {
     state_sender: StateSender,
-    task_handle: Option<JoinHandle<()>>
+    task_handle: Option<JoinHandle<()>>,
 }
 
 #[derive(Deserialize)]
@@ -30,59 +27,72 @@ impl Component for GpioSwitch {
     type Params = proto::SwitchParams;
     type Config = SwitchConfig;
     const STATE_TYPE_URL: &'static str = "type.googleapis.com/SwitchState";
-    const PARAMS_TYPE_URL: &'static str =  "type.googleapis.com/SwitchParams";
+    const PARAMS_TYPE_URL: &'static str = "type.googleapis.com/SwitchParams";
 
     fn new(_config: Self::Config, sender: StateSender) -> Self {
         GpioSwitch {
             state_sender: sender,
-            task_handle: None}
+            task_handle: None,
+        }
     }
 
     async fn init(&mut self, config: Self::Config) {
         let sender = self.state_sender.clone();
         self.task_handle = Some(tokio::spawn(async move {
             let mut chip = Chip::new(config.chip.clone())
-                .map_err(|_e| DecideError::Component { source:
-                    SwitchError::GpioChipError {dev: config.chip}.into()
-                }).unwrap();
-            let gpio_interrupt_line = chip.get_line(config.line.clone())
-                .map_err(|_e| DecideError::Component { source:
-                    SwitchError::GpioLineReqError {line: config.line}.into()
-                }).unwrap();
-            let mut interrupt = AsyncLineEventHandle::new(
-                gpio_interrupt_line.events(LineRequestFlags::INPUT,
-                                        EventRequestFlags::BOTH_EDGES,      // we're interested in capturing FALLING_EDGE
-                                        "lever-interrupt"     // but oddly setting flags to FALLING_EDGE still
-                                        )             // gives us both edges.
-                    .map_err(|_e| DecideError::Component {source:
-                        SwitchError::GpioFlagReqError {line: config.line,
-                                          flag: "INPUT".to_string()}.into() })
-                    .unwrap())
-                .map_err(|_e: gpio_cdev::Error| DecideError::Component { source:
-                    SwitchError::GpioAsyncLineError {line: config.line}.into()})
+                .map_err(|_e| DecideError::Component {
+                    source: SwitchError::GpioChipError { dev: config.chip }.into(),
+                })
                 .unwrap();
+            let gpio_interrupt_line = chip
+                .get_line(config.line.clone())
+                .map_err(|_e| DecideError::Component {
+                    source: SwitchError::GpioLineReqError { line: config.line }.into(),
+                })
+                .unwrap();
+            let mut interrupt = AsyncLineEventHandle::new(
+                gpio_interrupt_line
+                    .events(
+                        LineRequestFlags::INPUT,
+                        EventRequestFlags::BOTH_EDGES, // we're interested in capturing FALLING_EDGE
+                        "lever-interrupt", // but oddly setting flags to FALLING_EDGE still
+                    ) // gives us both edges.
+                    .map_err(|_e| DecideError::Component {
+                        source: SwitchError::GpioFlagReqError {
+                            line: config.line,
+                            flag: "INPUT".to_string(),
+                        }
+                        .into(),
+                    })
+                    .unwrap(),
+            )
+            .map_err(|_e: gpio_cdev::Error| DecideError::Component {
+                source: SwitchError::GpioAsyncLineError { line: config.line }.into(),
+            })
+            .unwrap();
 
             loop {
                 match interrupt.next().await {
-                    Some(event) => {
-                        match event.unwrap().event_type() {
-                            EventType::RisingEdge => {
-                                tracing::info!("lever pulled!");
-                                let state = Self::State{ switch: true };
-                                Self::send_state(&state, &sender);
-                            }
-                            EventType::FallingEdge => {continue}
+                    Some(event) => match event.unwrap().event_type() {
+                        EventType::RisingEdge => {
+                            tracing::info!("lever pulled!");
+                            let state = Self::State { switch: true };
+                            Self::send_state(&state, &sender);
                         }
+                        EventType::FallingEdge => continue,
+                    },
+                    None => {
+                        tracing::error!("lever gpio interrupted - no event?");
+                        continue;
                     }
-                    None => {tracing::error!("lever gpio interrupted - no event?");continue},
                 }
                 let mut debounce = false;
                 while !debounce {
                     tokio::select! {
                         _ = interrupt.next() => {}
                         _ = tokio::time::sleep(Duration::from_micros(20)) => {debounce=true}
-                    }}
-
+                    }
+                }
             }
         }));
         tracing::info!("lever initiated")
@@ -98,11 +108,11 @@ impl Component for GpioSwitch {
     }
 
     fn get_state(&self) -> Self::State {
-        Self::State{ switch: false }
+        Self::State { switch: false }
     }
 
     fn get_parameters(&self) -> Self::Params {
-        Self::Params{}
+        Self::Params {}
     }
 
     async fn shutdown(&mut self) {
@@ -113,15 +123,14 @@ impl Component for GpioSwitch {
     }
 }
 
-
 #[derive(Error, Debug)]
 pub enum SwitchError {
     #[error("could not initialize gpio device {dev:?}")]
-    GpioChipError{dev:String},
+    GpioChipError { dev: String },
     #[error("could not request lines {line:?} from gpio device")]
-    GpioLineReqError{line: u32},
+    GpioLineReqError { line: u32 },
     #[error("could not set gpio lines {line:?} to mode {flag:?}")]
-    GpioFlagReqError{line: u32, flag: String},
+    GpioFlagReqError { line: u32, flag: String },
     #[error("could not get async gpio line {line:?}")]
-    GpioAsyncLineError{line: u32},
+    GpioAsyncLineError { line: u32 },
 }

@@ -32,10 +32,7 @@ pub struct StateSender {
 
 impl StateSender {
     pub fn new(component: ComponentName, updates: mpsc::UnboundedSender<StateUpdate>) -> Self {
-        Self {
-            component,
-            updates,
-        }
+        Self { component, updates }
     }
 
     /// Records the current time and queues `state` for publishing. Once the
@@ -140,7 +137,11 @@ mod tests {
         let a = StateSender::new(ComponentName::from("a"), tx.clone());
         let b = StateSender::new(ComponentName::from("b"), tx);
         for i in 0..10u8 {
-            if i % 2 == 0 { a.send(any(i)) } else { b.send(any(i)) }
+            if i % 2 == 0 {
+                a.send(any(i))
+            } else {
+                b.send(any(i))
+            }
         }
         let mut last_time = SystemTime::UNIX_EPOCH;
         for i in 0..10u8 {

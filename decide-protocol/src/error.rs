@@ -56,7 +56,6 @@ pub enum ClientError {
     WrongAnyProtoType { actual: String, expected: String },
 }
 
-
 #[derive(Error, Debug)]
 pub enum ControllerError {
     #[error("could not determine config directory")]

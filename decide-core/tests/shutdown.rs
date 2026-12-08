@@ -24,8 +24,7 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(15);
 static PORTS: Mutex<()> = Mutex::const_new(());
 
 fn start_controller() -> (CancellationToken, JoinHandle<anyhow::Result<()>>) {
-    let components =
-        ComponentCollection::from_reader(CONFIG.as_bytes()).expect("load test config");
+    let components = ComponentCollection::from_reader(CONFIG.as_bytes()).expect("load test config");
     let shutdown = CancellationToken::new();
     let controller = tokio::spawn(run::launch_decide(components, shutdown.clone()));
     (shutdown, controller)
@@ -57,7 +56,9 @@ async fn stops_when_cancelled_and_releases_ports() {
     let _ports = PORTS.lock().await;
     for _ in 0..2 {
         let (shutdown, controller) = start_controller();
-        let state = get_lights_state().await.expect("controller answers requests");
+        let state = get_lights_state()
+            .await
+            .expect("controller answers requests");
         assert!(matches!(state, reply::Result::State(_)), "got {:?}", state);
         stop(shutdown, controller).await;
     }
@@ -67,7 +68,9 @@ async fn stops_when_cancelled_and_releases_ports() {
 async fn shuts_down_when_ports_are_taken() {
     let _ports = PORTS.lock().await;
     let (shutdown, controller) = start_controller();
-    get_lights_state().await.expect("first controller answers requests");
+    get_lights_state()
+        .await
+        .expect("first controller answers requests");
 
     let (_unused, second) = start_controller();
     let result = timeout(SHUTDOWN_TIMEOUT, second)

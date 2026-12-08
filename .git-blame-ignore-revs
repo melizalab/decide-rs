@@ -1,0 +1,8 @@
+# Commits that only reformat code, skipped by `git blame`. GitHub reads this
+# file automatically; for local Git, run
+#   git config blame.ignoreRevsFile .git-blame-ignore-revs
+
+# Format the workspace with rustfmt
+3e3e9b3ede430a0fde7042d1bb78560e637e8411
+# Store text files with LF line endings
+fdb60e0a759b8e3a913fa556076c3a07cc53e9a3

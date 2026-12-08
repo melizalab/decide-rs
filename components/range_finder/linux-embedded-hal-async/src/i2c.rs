@@ -76,10 +76,10 @@ impl LinuxI2c {
                 let mut msgs: Box<[LinuxI2CMessage]> = operations
                     .into_iter()
                     .map(|item| match item {
-                        Operation::Read(data) => LinuxI2CMessage::read(data)
-                            .with_address(address),
-                        Operation::Write(data) => LinuxI2CMessage::write(data)
-                            .with_address(address)
+                        Operation::Read(data) => LinuxI2CMessage::read(data).with_address(address),
+                        Operation::Write(data) => {
+                            LinuxI2CMessage::write(data).with_address(address)
+                        }
                     })
                     .collect();
                 self.0.transfer(&mut msgs)
