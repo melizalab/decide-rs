@@ -7,12 +7,7 @@ use std::thread;
 use alsa::{Direction, pcm::PCM};
 use async_trait::async_trait;
 use atomic_wait::{wait, wake_all};
-use futures::executor::block_on;
-use prost::Message;
-use prost_types::Any;
-use tokio::{self, sync::mpsc::Sender as tkSender};
-use tokio::sync::mpsc;
-use decide_protocol::{Component,
+use decide_protocol::{StateSender, Component,
                       error::DecideError
 };
 use crate::tasklets::PlaybackError;
@@ -28,7 +23,7 @@ pub struct AlsaPlayback {
     playback: Arc<AtomicU32>, //pause or resume
     frames: Arc<AtomicU32>,
     playback_queue: Arc<Mutex<HashMap<OsString, (Vec<i16>, u32)>>>,
-    state_sender: tkSender<Any>,
+    state_sender: StateSender,
     import_switch: Arc<AtomicU32>,
     shutdown: Option<(std::thread::JoinHandle<()>,std_mpsc::Sender<bool>)>,
 }
@@ -41,7 +36,7 @@ impl Component for AlsaPlayback {
     const STATE_TYPE_URL: &'static str = "type.googleapis.com/SaState";
     const PARAMS_TYPE_URL: &'static str = "type.googleapis.com/SaParams";
 
-    fn new(_config: Self::Config, state_sender: tkSender<Any>) -> Self {
+    fn new(_config: Self::Config, state_sender: StateSender) -> Self {
 
         AlsaPlayback{
             audio_id: Arc::new(Mutex::new(String::from("None"))),
@@ -144,14 +139,13 @@ impl Component for AlsaPlayback {
                 let frame_count = data.1.clone();
                 frames.store(frame_count.clone(), Ordering::Release);
 
-                block_on(
-                    Self::send_state(
-                        &Self::State {
-                            audio_id: stim_name.clone().into_string().unwrap(),
-                            playback: true,
-                            frame_count: frame_count.clone() },
-                        &sender
-                ));
+                Self::send_state(
+                    &Self::State {
+                        audio_id: stim_name.clone().into_string().unwrap(),
+                        playback: true,
+                        frame_count: frame_count.clone() },
+                    &sender
+                );
                 match audio_dev.prepare() {
                     Ok(n) => n,
                     Err(e) => {
@@ -169,13 +163,11 @@ impl Component for AlsaPlayback {
                 }
                 tracing::info!("sound-alsa: playback complete!");
                 // playback finished without interruption. Send info about completed stim
-                block_on(
-                    Self::send_state(&Self::State {
-                        audio_id: stim_name.clone().into_string().unwrap(),
-                        playback: false,
-                        frame_count: frame_count.clone()
-                    }, &sender)
-                );
+                Self::send_state(&Self::State {
+                    audio_id: stim_name.clone().into_string().unwrap(),
+                    playback: false,
+                    frame_count: frame_count.clone()
+                }, &sender);
                 playback.store(0, Ordering::Release);
                 //audio_dev.drop().unwrap();
             }
@@ -281,16 +273,6 @@ impl Component for AlsaPlayback {
             audio_count: self.audio_count.load(Ordering::Relaxed),
             sample_rate: self.sample_rate.load(Ordering::Relaxed),
         }
-    }
-
-    async fn send_state(state: &Self::State, sender: &mpsc::Sender<Any>) {
-        tracing::debug!("emitting state change");
-        sender.send(Any {
-            type_url: String::from(Self::STATE_TYPE_URL),
-            value: state.encode_to_vec(),
-        }).await.map_err(|_e| DecideError::Component { source:
-            PlaybackError::SendError.into()
-        }).unwrap();
     }
 
     async fn shutdown(&mut self) {

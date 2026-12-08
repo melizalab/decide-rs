@@ -1,6 +1,4 @@
 use thiserror::Error;
-use prost::Message;
-use prost_types::Any;
 use serde::Deserialize;
 
 use async_trait::async_trait;
@@ -8,7 +6,7 @@ use atomic_wait::{wait, wake_one};
 use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
 use std::sync::{atomic::AtomicBool, Arc};
 use tokio::{self, sync::mpsc, task::JoinHandle};
-use decide_protocol::{error::DecideError, Component};
+use decide_protocol::{StateSender, error::DecideError, Component};
 
 use simple_moving_average::{SMA, NoSumSMA};
 use vl53l4cd::Vl53l4cd;
@@ -21,7 +19,7 @@ pub struct TofSensor {
     polling: Arc<AtomicU32>,
     blocking: Arc<AtomicBool>,
     range: Arc<[AtomicU16; 2]>,
-    state_sender: mpsc::Sender<Any>,
+    state_sender: StateSender,
     shutdown: Option<(JoinHandle<()>,
                       mpsc::Sender<bool>)>
 }
@@ -30,7 +28,7 @@ pub struct Prox4040Sensor {
     polling: Arc<AtomicU32>,
     blocking: Arc<AtomicBool>,
     range: Arc<[AtomicU16; 2]>,
-    state_sender: mpsc::Sender<Any>,
+    state_sender: StateSender,
     shutdown: Option<(JoinHandle<()>,
                       mpsc::Sender<bool>)>
 }
@@ -43,7 +41,7 @@ impl Component for TofSensor {
     const STATE_TYPE_URL: &'static str = "type.googleapis.com/TofState";
     const PARAMS_TYPE_URL: &'static str = "type.googleapis.com/TofParams";
 
-    fn new(config: Self::Config, state_sender: mpsc::Sender<Any>) -> Self{
+    fn new(config: Self::Config, state_sender: StateSender) -> Self{
         TofSensor {
             polling: Arc::new(AtomicU32::new(1)),
             blocking: Arc::new(AtomicBool::new(false)),
@@ -120,12 +118,12 @@ impl Component for TofSensor {
                                 if (mean_range > range[0]) & (mean_range < range[1]) & (!blocking) {
                                     tracing::info!("rangefinder blocked!");
                                     Self::send_state(
-                                        &Self::State { polling: true, blocking: true }, &sender).await;
+                                        &Self::State { polling: true, blocking: true }, &sender);
                                     blocking = true
                                 } else if blocking & ((mean_range < range[0]) | (mean_range > range[1])) {
                                     tracing::info!("rangefinder unblocked!");
                                     Self::send_state(
-                                        &Self::State { polling: true, blocking: false }, &sender).await;
+                                        &Self::State { polling: true, blocking: false }, &sender);
                                     blocking = false
                                 }
                             }
@@ -168,14 +166,6 @@ impl Component for TofSensor {
         Self::Params {}
     }
 
-    async fn send_state(state: &Self::State, sender: &mpsc::Sender<Any>) {
-        sender.send(Any {
-            type_url: String::from(Self::STATE_TYPE_URL),
-            value: state.encode_to_vec(),
-        }).await.map_err(|_e| DecideError::Component { source:
-            TofError::SendError.into() }).unwrap();
-    }
-
     async fn shutdown(&mut self) {
         if let Some((handle, sender)) = self.shutdown.take() {
             drop(sender);
@@ -193,7 +183,7 @@ impl Component for Prox4040Sensor {
     const STATE_TYPE_URL: &'static str = "type.googleapis.com/TofState";
     const PARAMS_TYPE_URL: &'static str = "type.googleapis.com/TofParams";
 
-    fn new(config: Self::Config, state_sender: mpsc::Sender<Any>) -> Self{
+    fn new(config: Self::Config, state_sender: StateSender) -> Self{
         Prox4040Sensor {
             polling: Arc::new(AtomicU32::new(1)),
             blocking: Arc::new(AtomicBool::new(false)),
@@ -266,14 +256,14 @@ impl Component for Prox4040Sensor {
                         Self::send_state(
                             &Self::State { polling: true, blocking: true },
                             &sender
-                        ).await;
+                        );
                         blocking = true
                     } else if blocking & ((mean_range < range[0]) | (mean_range > range[1])) {
                         tracing::info!("rangefinder unblocked!");
                         Self::send_state(
                             &Self::State { polling: true, blocking: false },
                             &sender
-                        ).await;
+                        );
                         blocking = false
                     }
                 };
@@ -315,14 +305,6 @@ impl Component for Prox4040Sensor {
         Self::Params {}
     }
 
-    async fn send_state(state: &Self::State, sender: &mpsc::Sender<Any>) {
-        sender.send(Any {
-            type_url: String::from(Self::STATE_TYPE_URL),
-            value: state.encode_to_vec(),
-        }).await.map_err(|_e| DecideError::Component { source:
-        TofError::SendError.into() }).unwrap();
-    }
-
     async fn shutdown(&mut self) {
         if let Some((handle, sender)) = self.shutdown.take() {
             drop(sender);
@@ -354,6 +336,4 @@ pub enum TofError {
     I2CError{tag: String},
     #[error("too many invalid readings from device.")]
     MeasureError,
-    #[error("could not send state update")]
-    SendError,
 }

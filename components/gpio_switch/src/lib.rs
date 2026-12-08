@@ -1,18 +1,16 @@
 use async_trait::async_trait;
-use decide_protocol::{error::DecideError,
+use decide_protocol::{StateSender, error::DecideError,
                       Component};
 use gpio_cdev::{Chip, AsyncLineEventHandle,
                 EventRequestFlags, EventType,
                 LineRequestFlags};
 use futures::stream::StreamExt;
-use prost::Message;
-use prost_types::Any;
 use serde::Deserialize;
 use thiserror::Error;
-use tokio::{self, time::{Duration}, sync::mpsc::Sender, task::JoinHandle};
+use tokio::{self, time::{Duration}, task::JoinHandle};
 
 pub struct GpioSwitch {
-    state_sender: Sender<Any>,
+    state_sender: StateSender,
     task_handle: Option<JoinHandle<()>>
 }
 
@@ -34,7 +32,7 @@ impl Component for GpioSwitch {
     const STATE_TYPE_URL: &'static str = "type.googleapis.com/SwitchState";
     const PARAMS_TYPE_URL: &'static str =  "type.googleapis.com/SwitchParams";
 
-    fn new(_config: Self::Config, sender: Sender<Any>) -> Self {
+    fn new(_config: Self::Config, sender: StateSender) -> Self {
         GpioSwitch {
             state_sender: sender,
             task_handle: None}
@@ -71,7 +69,7 @@ impl Component for GpioSwitch {
                             EventType::RisingEdge => {
                                 tracing::info!("lever pulled!");
                                 let state = Self::State{ switch: true };
-                                Self::send_state(&state, &sender).await;
+                                Self::send_state(&state, &sender);
                             }
                             EventType::FallingEdge => {continue}
                         }
@@ -107,15 +105,6 @@ impl Component for GpioSwitch {
         Self::Params{}
     }
 
-    async fn send_state(state: &Self::State, sender: &Sender<Any>) {
-        tracing::debug!("emiting state change");
-        sender.send(Any {
-            type_url: String::from(Self::STATE_TYPE_URL),
-            value: state.encode_to_vec(),
-        }).await.map_err(|_e| DecideError::Component { source:
-            SwitchError::SendError.into() }).unwrap();
-    }
-
     async fn shutdown(&mut self) {
         if let Some(task_handle) = self.task_handle.take() {
             task_handle.abort();
@@ -135,6 +124,4 @@ pub enum SwitchError {
     GpioFlagReqError{line: u32, flag: String},
     #[error("could not get async gpio line {line:?}")]
     GpioAsyncLineError{line: u32},
-    #[error("could not send state update")]
-    SendError,
 }

@@ -16,7 +16,7 @@ pub use external::{
 };
 
 mod internal;
-pub use internal::Component;
+pub use internal::{Component, StateSender, StateUpdate};
 
 pub type Result<T> = core::result::Result<T, DecideError>;
 

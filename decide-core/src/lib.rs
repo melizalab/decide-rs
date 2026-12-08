@@ -18,18 +18,16 @@ use decide_protocol::{
     proto, ComponentName,
     ComponentRequest::{self, *},
     GeneralRequest::{self, *},
-    Request, RequestType, Result,
+    Request, RequestType, Result, StateSender, StateUpdate,
 };
 use directories::ProjectDirs;
-use futures::{future, stream, Stream, StreamExt};
+use futures::{future, Stream, StreamExt};
 use prost::Message;
-use prost_types::Any;
 use prost_types::Timestamp;
 use serde::Deserialize;
 use serde_value::Value;
 use sha3::{digest::Update, Digest, Sha3_256};
 use std::convert::TryFrom;
-use std::time::{SystemTime, UNIX_EPOCH};
 use std::{collections::HashMap, time::Duration};
 use std::{fs::File, io::Read};
 use tmq::Multipart;
@@ -38,7 +36,7 @@ use tokio::{
     task::JoinHandle,
     time::timeout,
 };
-use tokio_stream::wrappers::ReceiverStream;
+use tokio_stream::wrappers::UnboundedReceiverStream;
 #[macro_use]
 extern crate tracing;
 use tracing::instrument;
@@ -105,15 +103,18 @@ impl ComponentCollection {
             serde_yaml::from_slice(&file_buf[..]).map_err(ControllerError::from)?;
         let config_id = Sha3_256::new().chain(&file_buf).finalize();
         let config_id = format!("{:x}", config_id);
-        let (components, state_stream): (_, HashMap<_, _>) = components_config
+        // Every component reports state changes to one queue, so they are published
+        // in the order they happened.
+        let (updates_tx, updates_rx) = mpsc::unbounded_channel::<StateUpdate>();
+        let components = components_config
             .0
             .into_iter()
             .map(|(name, item)| {
                 let (request_tx, mut request_rx) = mpsc::channel::<RequestBundle>(100);
-                let (state_tx, state_rx) = mpsc::channel::<Any>(100);
+                let state_sender = StateSender::new(name.clone(), updates_tx.clone());
                 let config = item.config.clone();
                 let mut component =
-                    ComponentKind::from_name(&item.driver[..], item.config, state_tx)
+                    ComponentKind::from_name(&item.driver[..], item.config, state_sender)
                         .with_context(|| format!("failed to initialize {:?}", name))?;
                 let name_ = name.clone();
                 // The worker serves requests until its channel closes, then shuts the
@@ -132,13 +133,11 @@ impl ComponentCollection {
                     requests: request_tx,
                     task,
                 };
-                Ok(((name.clone(), worker), (name, state_rx.into())))
+                Ok((name, worker))
             })
-            .collect::<anyhow::Result<Vec<_>>>()?
-            .into_iter()
-            .unzip();
+            .collect::<anyhow::Result<HashMap<_, _>>>()?;
         debug!("components initialized");
-        let pub_stream = build_pub_stream(state_stream);
+        let pub_stream = build_pub_stream(UnboundedReceiverStream::new(updates_rx));
         Ok((
             ComponentCollection {
                 components,
@@ -288,27 +287,84 @@ async fn execute(
     .into())
 }
 
-fn build_pub_stream<I>(state_stream: I) -> impl Stream<Item = Multipart>
-where
-    I: IntoIterator<Item = (ComponentName, ReceiverStream<Any>)>,
-{
-    stream::select_all(
-        state_stream
-            .into_iter()
-            .map(|(name, state_rx)| state_rx.map(move |state| (name.clone(), state))),
-    )
-    .map(|(name, state)| {
-        let topic = String::from("state/") + &name.0;
+fn build_pub_stream(updates: UnboundedReceiverStream<StateUpdate>) -> impl Stream<Item = Multipart> {
+    updates.map(|update| {
+        let topic = String::from("state/") + &update.component.0;
         let pub_message = proto::Pub {
-            state: Some(state),
-            time: Some(Timestamp {
-                seconds: SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .expect("time went backwards")
-                    .as_secs() as i64,
-                nanos: 0,
-            }),
+            state: Some(update.state),
+            time: Some(Timestamp::from(update.time)),
         };
         Multipart::from(vec![topic.as_bytes(), &pub_message.encode_to_vec()[..]])
     })
+}
+
+#[cfg(all(test, feature = "dummy-mode"))]
+mod tests {
+    use super::*;
+    use decide_protocol::Component;
+    use lights::Lights;
+    use prost_types::Any;
+
+    const CONFIG: &str = "
+left:
+  driver: Lights
+  config:
+    pin: 4
+right:
+  driver: Lights
+  config:
+    pin: 5
+";
+
+    /// A ChangeState request as the router socket delivers it, with the client's
+    /// identity and the empty delimiter frame in front.
+    fn change_lights(component: &str, on: bool) -> Multipart {
+        let state = Any {
+            type_url: Lights::STATE_TYPE_URL.into(),
+            value: lights::proto::State { on }.encode_to_vec(),
+        };
+        let request = Request {
+            request_type: RequestType::Component(ComponentRequest::ChangeState),
+            component: Some(ComponentName::from(component)),
+            body: proto::StateChange { state: Some(state) }.encode_to_vec(),
+        };
+        let mut message = Multipart::from(request);
+        message.push_front(zmq::Message::new());
+        message.push_front(zmq::Message::from(&b"client"[..]));
+        message
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn state_changes_are_published_in_order() {
+        let (mut components, pubs) =
+            ComponentCollection::from_reader(CONFIG.as_bytes()).expect("load test config");
+        let mut pubs = Box::pin(pubs);
+        let changes: Vec<(&str, bool)> = (0..20)
+            .map(|i| (if i % 2 == 0 { "left" } else { "right" }, i % 4 < 2))
+            .collect();
+        for (component, on) in &changes {
+            let mut reply = components.dispatch(change_lights(component, *on)).await;
+            let reply = proto::Reply::decode(&reply.pop_back().unwrap()[..]).unwrap();
+            assert_eq!(reply.result, Some(proto::reply::Result::Ok(())), "{}", component);
+        }
+
+        let mut times = Vec::new();
+        for (component, on) in &changes {
+            let message = timeout(Duration::from_secs(1), pubs.next())
+                .await
+                .expect("no update within 1 s")
+                .expect("an update for each change");
+            let topic = std::str::from_utf8(&message[0]).unwrap();
+            assert_eq!(topic, format!("state/{}", component));
+            let pub_message = proto::Pub::decode(&message[1][..]).unwrap();
+            let state = pub_message.state.expect("pub has a state");
+            let state = lights::proto::State::decode(&state.value[..]).unwrap();
+            assert_eq!(state.on, *on, "update for {} out of order", component);
+            let time = pub_message.time.expect("pub has a time");
+            times.push((time.seconds, time.nanos));
+        }
+        assert!(times.windows(2).all(|w| w[0] <= w[1]), "times went backwards");
+        // Whole-second times would have every nanos field zero.
+        assert!(times.iter().any(|&(_, nanos)| nanos != 0), "times are truncated");
+    }
 }

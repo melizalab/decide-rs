@@ -4,16 +4,13 @@ use std::sync::{Arc, atomic::{AtomicBool, AtomicU8, Ordering}};
 use std::time::{SystemTime, UNIX_EPOCH};
 use chrono::prelude::*;
 use async_trait::async_trait;
-use prost::Message;
-use prost_types::Any;
 use serde::Deserialize;
 use thiserror::Error;
 use tokio::{self,
-            sync::mpsc::Sender,
             time::{Duration, sleep}
 };
 use tokio::task::JoinHandle;
-use decide_protocol::{Component, error::DecideError};
+use decide_protocol::{StateSender, Component, error::DecideError};
 
 pub mod proto {
     include!(concat!(env!("OUT_DIR"), "/_.rs"));
@@ -26,7 +23,7 @@ pub struct HouseLight {
     daytime: Arc<AtomicBool>,
     interval_sec: u64,
     config: Config,
-    state_sender: Sender<Any>,
+    state_sender: StateSender,
     task_handle: Option<JoinHandle<()>>,
 }
 
@@ -38,7 +35,7 @@ impl Component for HouseLight {
     const STATE_TYPE_URL: &'static str = "type.googleapis.com/HlState";
     const PARAMS_TYPE_URL: &'static str = "type.googleapis.com/HlParams";
 
-    fn new(config: Self::Config, state_sender: Sender<Any>) -> Self {
+    fn new(config: Self::Config, state_sender: StateSender) -> Self {
         use std::path::Path;
 
         let pwm_address: String = String::from("/sys/class/pwm/pwmchip2/pwm1/");
@@ -89,7 +86,7 @@ impl Component for HouseLight {
                         &Self::State{ manual: true, dyson: false,
                                            brightness: bt as i32, daytime: dt },
                         &sender
-                    ).await;
+                    );
                 } else { // normal daylight setting
 
                     let dyson  = fake_sun.load(Ordering::Relaxed);
@@ -107,7 +104,7 @@ impl Component for HouseLight {
                         &Self::State{ manual: false, dyson,
                             brightness: new_brightness as i32, daytime: dt },
                         &sender
-                    ).await;
+                    );
                 }
                 sleep(Duration::from_secs(interval_sec)).await;
             }
@@ -116,7 +113,6 @@ impl Component for HouseLight {
     }
 
     fn change_state(&mut self, state: Self::State) -> decide_protocol::Result<()> {
-        let sender = self.state_sender.clone();
         self.manual.store(state.manual, Ordering::Relaxed);
         self.dyson.store(state.dyson, Ordering::Relaxed);
 
@@ -148,9 +144,7 @@ impl Component for HouseLight {
             brightness: new_brightness as i32,
             daytime: self.daytime.load(Ordering::Relaxed)
         };
-        tokio::spawn(async move {
-            Self::send_state(&new_state, &sender).await;
-        });
+        Self::send_state(&new_state, &self.state_sender);
 
         Ok(())
     }
@@ -173,15 +167,6 @@ impl Component for HouseLight {
         Self::Params {
             clock_interval_sec: self.interval_sec as i64
         }
-    }
-
-    async fn send_state(state: &Self::State, sender: &Sender<Any>) {
-        sender.send(Any {
-            type_url: String::from(Self::STATE_TYPE_URL),
-            value: state.encode_to_vec(),
-        }).await.map_err(|_e| DecideError::Component {
-            source: HouseLightError::SendError.into()
-        }).unwrap();
     }
 
     async fn shutdown(&mut self) {
@@ -249,8 +234,6 @@ pub enum HouseLightError {
     InvalidFs{requested: String},
     #[error("could not write value {value:?} to file {path:?}")]
     WriteError{path: String, value: String},
-    #[error("could not send state change")]
-    SendError,
     #[error("could not acquire Unix-Epoch time from system")]
     SysTimeError
 }

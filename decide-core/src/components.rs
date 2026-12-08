@@ -11,10 +11,9 @@ macro_rules! impl_components {
     ($($component:ident),*) => {
         pub use component_kind::ComponentKind;
         mod component_kind {
-            use decide_protocol::{error::ControllerError, Component, Result};
+            use decide_protocol::{error::ControllerError, Component, Result, StateSender};
             use prost_types::Any;
             use serde_value::Value;
-            use tokio::sync::mpsc;
 
             mod types {
                 $(
@@ -34,11 +33,8 @@ macro_rules! impl_components {
 
             #[cfg(feature = "dummy-mode")]
             mod dummy {
-                use decide_protocol::{Result, Component, error::DecideError};
-                use tokio::sync::mpsc;
+                use decide_protocol::{Result, Component, StateSender};
                 use async_trait::async_trait;
-                use prost_types::Any;
-                use prost::Message;
 
                 /// non-dummy components
                 mod real {
@@ -51,7 +47,7 @@ macro_rules! impl_components {
                         state: <real::$component as Component>::State,
                         params: <real::$component as Component>::Params,
                         _config: <real::$component as Component>::Config,
-                        state_sender: mpsc::Sender<Any>,
+                        state_sender: StateSender,
                     }
 
                     #[async_trait]
@@ -62,7 +58,7 @@ macro_rules! impl_components {
                         const STATE_TYPE_URL: &'static str = <real::$component as Component>::STATE_TYPE_URL;
                         const PARAMS_TYPE_URL: &'static str = <real::$component as Component>::PARAMS_TYPE_URL;
 
-                        fn new(config: Self::Config, state_sender: mpsc::Sender<Any>) -> Self {
+                        fn new(config: Self::Config, state_sender: StateSender) -> Self {
                             let state = Self::State::default();
                             let params = Self::Params::default();
                             $component {
@@ -76,14 +72,8 @@ macro_rules! impl_components {
                         async fn init(&mut self, _config: Self::Config) { }
 
                         fn change_state(&mut self, state: Self::State) -> Result<()> {
-                            self.state = state.clone();
-                            let sender = self.state_sender.clone();
-                            tokio::spawn(async move {
-                                sender.send(Any {
-                                    type_url: String::from(Self::STATE_TYPE_URL),
-                                    value: state.encode_to_vec()
-                                }).await.map_err(|e| DecideError::Component{ source: e.into() }).unwrap();
-                            });
+                            Self::send_state(&state, &self.state_sender);
+                            self.state = state;
                             Ok(())
                         }
 
@@ -99,12 +89,6 @@ macro_rules! impl_components {
                         fn get_state(&self) -> Self::State {
                             self.state.clone()
                         }
-
-                        // Generic method for emitting state change from within thread
-                        async fn send_state(
-                            _state: &Self::State,
-                            _sender: &mpsc::Sender<Any>
-                        ) {}
 
                         async fn shutdown(&mut self) {}
                     }
@@ -164,7 +148,7 @@ macro_rules! impl_components {
                     }
                 }
 
-                pub fn from_name<S: AsRef<str>>(driver_name: S, config: Value, sender: mpsc::Sender<Any>) -> anyhow::Result<Self> {
+                pub fn from_name<S: AsRef<str>>(driver_name: S, config: Value, sender: StateSender) -> anyhow::Result<Self> {
                     let driver_name = driver_name.as_ref();
                     match driver_name {
                         $(

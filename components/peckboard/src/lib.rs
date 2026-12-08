@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use decide_protocol::{error::DecideError,
+use decide_protocol::{StateSender, error::DecideError,
                       Component};
 use futures::stream::StreamExt;
 use gpio_cdev::{AsyncLineEventHandle, Chip,
@@ -8,20 +8,18 @@ use gpio_cdev::{AsyncLineEventHandle, Chip,
                 LineRequestFlags,
                 MultiLineHandle
 };
-use prost::Message;
-use prost_types::Any;
 use serde::Deserialize;
 use std::path::Path;
 use thiserror::Error;
-use tokio::{self, sync::mpsc::Sender, task::JoinHandle, time::Duration};
+use tokio::{self, task::JoinHandle, time::Duration};
 
 pub struct PeckboardKeys {
-    state_sender: Sender<Any>,
+    state_sender: StateSender,
     task_handle: Option<JoinHandle<()>>,
 }
 
 pub struct FinchboardKeys {
-    state_sender: Sender<Any>,
+    state_sender: StateSender,
     task_handle: Option<JoinHandle<()>>,
 }
 
@@ -34,7 +32,7 @@ impl Component for PeckboardKeys {
     const STATE_TYPE_URL: &'static str = "type.googleapis.com/KeyState";
     const PARAMS_TYPE_URL: &'static str = "type.googleapis.com/KeyParams";
 
-    fn new(_config: Self::Config, sender: Sender<Any>) -> Self {
+    fn new(_config: Self::Config, sender: StateSender) -> Self {
         if !Path::new("/sys/class/i2c-adapter/i2c-1/1-0020").exists() {
             panic!("{}", PeckError::MissingDevice);
         };
@@ -121,7 +119,7 @@ impl Component for PeckboardKeys {
                                     peck_center: values[1] != 0,
                                     peck_right: values[0] != 0,
                                 };
-                                Self::send_state(&state, &sender).await;
+                                Self::send_state(&state, &sender);
                             }
                         }
                     }
@@ -161,16 +159,6 @@ impl Component for PeckboardKeys {
         Self::Params {}
     }
 
-    async fn send_state(state: &Self::State, sender: &Sender<Any>) {
-        tracing::debug!("emitting state change");
-        sender.send(Any {
-            type_url: String::from(Self::STATE_TYPE_URL),
-            value: state.encode_to_vec(),
-        }).await.map_err(|_e| DecideError::Component { source:
-                PeckError::SendError.into() })
-            .unwrap();
-    }
-
     async fn shutdown(&mut self) {
         if let Some(task_handle) = self.task_handle.take() {
             task_handle.abort();
@@ -187,7 +175,7 @@ impl Component for FinchboardKeys {
     const STATE_TYPE_URL: &'static str = "type.googleapis.com/KeyState";
     const PARAMS_TYPE_URL: &'static str = "type.googleapis.com/KeyParams";
 
-    fn new(_config: Self::Config, sender: Sender<Any>) -> Self {
+    fn new(_config: Self::Config, sender: StateSender) -> Self {
 
         if !Path::new("/sys/class/i2c-adapter/i2c-1/1-0020").exists() {
             panic!("{}", PeckError::MissingDevice);
@@ -281,7 +269,7 @@ impl Component for FinchboardKeys {
                                     peck_center: false,
                                     peck_right: right_vals.iter().any(|&i|i==1)
                                 };
-                                Self::send_state(&state, &sender).await;
+                                Self::send_state(&state, &sender);
                             }
                         }
                     }
@@ -319,16 +307,6 @@ impl Component for FinchboardKeys {
 
     fn get_parameters(&self) -> Self::Params {
         Self::Params {}
-    }
-
-    async fn send_state(state: &Self::State, sender: &Sender<Any>) {
-        tracing::debug!("emitting state change");
-        sender.send(Any {
-            type_url: String::from(Self::STATE_TYPE_URL),
-            value: state.encode_to_vec(),
-        }).await.map_err(|_e| DecideError::Component { source:
-                PeckError::SendError.into() })
-            .unwrap();
     }
 
     async fn shutdown(&mut self) {
@@ -377,6 +355,4 @@ pub enum PeckError {
     GpioLineGetError,
     #[error("could not get async handle for gpio line {line:?}")]
     GpioAsyncLineError{line: u32},
-    #[error("could not send state update")]
-    SendError,
 }
