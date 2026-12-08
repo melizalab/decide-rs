@@ -55,3 +55,13 @@ cargo test --workspace --features decide-core/dummy-mode
 
 The integration tests use the controller's localhost ports (7897 and 7898).
 Stop any other controller using those ports before running the tests.
+
+## formatting
+
+Format code with `cargo fmt --all` before committing. CI fails if
+`cargo fmt --all --check` finds changes. Commits that only reformat code are
+listed in `.git-blame-ignore-revs`; to have `git blame` skip them locally, run
+
+```bash
+git config blame.ignoreRevsFile .git-blame-ignore-revs
+```
