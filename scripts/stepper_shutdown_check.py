@@ -17,15 +17,22 @@ Run on the box with the binary under test:
 
 Needs pyzmq and protobuf, as py_crust does, and py_crust's generated protobuf
 modules. Arguments after `--` are passed to decide-core.
+
+Debugfs and gpioinfo show no value for a line nobody holds, and gpioget would
+make it an input. To see what the motor lines are doing after exit, read the
+GPIO bank registers instead (root only, read-only):
+
+    sudo python3 stepper_shutdown_check.py --lines-only
 """
 import argparse
+import ctypes
+import mmap
+import os
 import signal
 import subprocess
 import sys
 import time
 from pathlib import Path
-
-import zmq
 
 p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
 p.add_argument("--decide-core", default="decide-core", help="decide-core binary to run")
@@ -34,8 +41,48 @@ p.add_argument("--component", default="stepper-motor", help="stepper motor's nam
 p.add_argument("--idle", action="store_true", help="do not start the motor")
 p.add_argument("--run-ms", type=int, default=10000, help="motor timeout_ms to set (default 10000)")
 p.add_argument("--delay", type=float, default=1.0, help="seconds between motor start and SIGINT")
+p.add_argument("--lines", default="gpiochip1:13,12 gpiochip3:19,21",
+               help="motor lines as chip:offset,... (motor1_offsets and motor3_offsets)")
+p.add_argument("--lines-only", action="store_true",
+               help="only read the motor lines' registers (needs root), then exit")
 p.add_argument("decide_args", nargs="*", help="extra decide-core arguments (after --)")
 args = p.parse_args()
+
+# AM335x GPIO bank registers (TRM section 25.4)
+GPIO_OE, GPIO_DATAIN, GPIO_DATAOUT = 0x134, 0x138, 0x13C
+
+
+def read_lines():
+    """Print each motor line's direction and level from its bank's registers, changing nothing."""
+    try:
+        fd = os.open("/dev/mem", os.O_RDWR | os.O_SYNC)
+    except PermissionError:
+        print("  reading the GPIO registers needs root: sudo python3 stepper_shutdown_check.py --lines-only")
+        return
+    try:
+        for item in args.lines.split():
+            chip, offsets = item.split(":")
+            # /sys/bus/gpio/devices/gpiochip1 resolves to .../4804c000.gpio/gpiochip1
+            bank = Path(os.path.realpath(f"/sys/bus/gpio/devices/{chip}")).parent.name
+            base = int(bank.split(".")[0], 16)
+            mem = mmap.mmap(fd, mmap.PAGESIZE, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE, offset=base)
+            # aligned 32-bit loads; nothing is written
+            oe, din, dout = (ctypes.c_uint32.from_buffer(mem, r).value for r in (GPIO_OE, GPIO_DATAIN, GPIO_DATAOUT))
+            for n in offsets.split(","):
+                bit = 1 << int(n)
+                direction = "input" if oe & bit else "output"
+                print(f"  {chip} line {n:>2}: {direction:6}  pin {int(bool(din & bit))}  output latch {int(bool(dout & bit))}")
+            mem.close()
+    finally:
+        os.close(fd)
+
+
+if args.lines_only:
+    print(f"Motor lines ({args.lines}):")
+    read_lines()
+    sys.exit()
+
+import zmq  # noqa: E402
 
 sys.path.insert(0, str(Path(args.py_crust) / "scripts" / "lib" / "generator_hex"))
 import decide_pb2  # noqa: E402
@@ -127,5 +174,5 @@ for chip in ("pwmchip5", "pwmchip0"):
             value = enable.read_text().strip() if enable.exists() else "not exported"
             print(f"  {enable}: {value}")
         break
-print("Check the motor lines with: sudo grep -A32 -E '^gpiochip[13]:' /sys/kernel/debug/gpio")
-print("(gpioget would switch the lines to inputs; debugfs reads outputs as they are.)")
+print(f"Motor lines ({args.lines}):")
+read_lines()
