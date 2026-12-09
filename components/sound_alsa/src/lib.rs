@@ -142,6 +142,14 @@ impl Component for AlsaPlayback {
                 })
                 .unwrap();
 
+            // hw_params leaves the stream prepared. With the boxes' USB card and kernel, a
+            // prepared stream already runs its USB endpoint, costing about 13% CPU in USB
+            // interrupts (#36). Stop it until the first stimulus; each playback prepares
+            // the stream again.
+            if let Err(e) = audio_dev.drop() {
+                tracing::warn!("sound-alsa could not stop the stream after setup: {e}");
+            }
+
             // shutdown() sets `stopping` and wakes both waits. A wait can also return
             // spuriously, so each one rechecks its condition.
             'stim: loop {
