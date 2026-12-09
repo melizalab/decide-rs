@@ -78,7 +78,10 @@ impl Component for AlsaPlayback {
         self.sample_rate
             .store(config.sample_rate, Ordering::Release);
         //playback thread
-        let handle = thread::spawn(move || {
+        // Named so it can be told apart in logs, top -H and kernel oopses; an unnamed
+        // thread would inherit the tokio worker's name.
+        let builder = thread::Builder::new().name("sound-alsa".into());
+        let spawned = builder.spawn(move || {
             let audio_dev = PCM::new(&config.audio_device.clone(), Direction::Playback, false)
                 .map_err(|_e| DecideError::Component {
                     source: PlaybackError::HardwareSetupError {
@@ -245,15 +248,30 @@ impl Component for AlsaPlayback {
             // Stop the stream without playing out the buffer, then close the device here,
             // while the controller is still running, rather than leaving it to the kernel
             // at process exit.
+            tracing::debug!(
+                "sound-alsa stopping stream in state {:?}",
+                audio_dev.state()
+            );
             if let Err(e) = audio_dev.drop() {
                 tracing::warn!("sound-alsa could not stop the stream at shutdown: {e}");
             }
+            // Stopping a running stream starts cancelling its USB transfers without
+            // waiting for them. On the boxes' kernel, closing right after stopping a running
+            // stream has oopsed the USB host driver (#36). Waiting for the cancelled
+            // transfers to finish before closing is meant to avoid that.
+            thread::sleep(Self::CLOSE_DELAY);
+            tracing::debug!("sound-alsa closing device in state {:?}", audio_dev.state());
             drop(io);
             drop(audio_dev);
             tracing::debug!("sound-alsa playback thread stopped, device closed");
         });
-        tracing::info!("sound-alsa initiated.");
-        self.playback_thread = Some(handle);
+        match spawned {
+            Ok(handle) => {
+                self.playback_thread = Some(handle);
+                tracing::info!("sound-alsa initiated.");
+            }
+            Err(e) => tracing::error!("sound-alsa could not start its playback thread: {e}"),
+        }
     }
 
     fn change_state(&mut self, state: Self::State) -> decide_protocol::Result<()> {
@@ -445,6 +463,7 @@ impl Component for AlsaPlayback {
 
 impl AlsaPlayback {
     const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+    const CLOSE_DELAY: Duration = Duration::from_millis(100);
 }
 
 pub mod proto {
