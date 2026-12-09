@@ -21,6 +21,7 @@ pub struct StepperMotor {
     direction: Arc<AtomicBool>,
     timeout_ms: Arc<AtomicU64>,
     state_sender: StateSender,
+    pwm_chip: &'static str,
     req_sender: Option<mpsc::Sender<[bool; 2]>>, // communication between the state_change function and motor thread
     shutdown: Option<(tokio::task::JoinHandle<()>, mpsc::Sender<bool>)>,
 }
@@ -43,7 +44,7 @@ impl Component for StepperMotor {
         } else {
             "pwmchip0"
         };
-        for pwm_address in ["0", "1"] {
+        for pwm_address in Self::PWM_CHANNELS {
             if !Path::new(&format!(
                 "/sys/class/pwm/{}/pwm{}",
                 chip_address, pwm_address
@@ -84,6 +85,7 @@ impl Component for StepperMotor {
             direction: Arc::new(AtomicBool::new(true)),
             timeout_ms: Arc::new(AtomicU64::new(4000)),
             state_sender,
+            pwm_chip: chip_address,
             req_sender: None,
             shutdown: None,
         }
@@ -122,15 +124,14 @@ impl Component for StepperMotor {
 
         let motor_handle = tokio::spawn(async move {
             let mut step = 0;
-            loop {
-                if shutdown_rx.try_recv().unwrap_err() == mpsc::error::TryRecvError::Disconnected {
-                    StepperMotor::pause_motor(&motor_1_handle, &motor_3_handle);
-                    break;
-                }
-
+            // Nothing is sent on the shutdown channel: recv() returns None once
+            // shutdown() drops the sender.
+            'run: loop {
                 // One of three things can trigger motor running: either the 2 switches, or client signal
-                let mut state =
-                    StepperMotor::poll_change(&mut switch_14, &mut switch_15, &mut req_rcv).await;
+                let mut state = tokio::select! {
+                    _ = shutdown_rx.recv() => break 'run,
+                    state = StepperMotor::poll_change(&mut switch_14, &mut switch_15, &mut req_rcv) => state,
+                };
 
                 if state.running {
                     tracing::debug!("stepper motor running!");
@@ -149,7 +150,10 @@ impl Component for StepperMotor {
                             state.direction,
                         )
                         .await;
-                        tokio::time::sleep(Duration::from_micros(dt)).await
+                        tokio::select! {
+                            _ = shutdown_rx.recv() => break 'run,
+                            _ = tokio::time::sleep(Duration::from_micros(dt)) => {}
+                        }
                     }
                     StepperMotor::pause_motor(&motor_1_handle, &motor_3_handle);
                     tracing::debug!("stepper motor stopped!");
@@ -172,6 +176,15 @@ impl Component for StepperMotor {
                     tokio::time::sleep(Duration::from_micros(dt)).await;
                 }
             }
+            StepperMotor::pause_motor(&motor_1_handle, &motor_3_handle);
+            if running.swap(false, Ordering::AcqRel) {
+                let state = proto::SmState {
+                    running: false,
+                    direction: direction.load(Ordering::Acquire),
+                };
+                Self::send_state(&state, &state_sender);
+            }
+            tracing::debug!("stepper motor task stopped");
         });
         self.shutdown = Some((motor_handle, shutdown_tx));
         tracing::info!("stepper motor initiated.");
@@ -216,17 +229,29 @@ impl Component for StepperMotor {
     }
 
     async fn shutdown(&mut self) {
-        if let Some((motor_handle, sd_tx)) = self.shutdown.take() {
+        if let Some((mut motor_handle, sd_tx)) = self.shutdown.take() {
+            // The motor task sees the closed channel, turns the coils off and exits.
             drop(sd_tx);
-            motor_handle.abort();
-            motor_handle.await.unwrap_err();
+            match tokio::time::timeout(Self::SHUTDOWN_TIMEOUT, &mut motor_handle).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => tracing::error!("stepper motor task failed: {e}"),
+                Err(_) => {
+                    tracing::error!(
+                        "stepper motor task did not stop; coils may still be energized"
+                    );
+                    motor_handle.abort();
+                }
+            }
         }
+        self.disable_pwm();
     }
 }
 
 struct LinesVal([u8; 2]);
 
 impl StepperMotor {
+    const PWM_CHANNELS: [&'static str; 2] = ["0", "1"];
+    const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
     const NUM_HALF_STEPS: usize = 8;
     const ALL_OFF: LinesVal = LinesVal([0, 0]);
     const HALF_STEPS: [(LinesVal, LinesVal); 8] = [
@@ -239,6 +264,15 @@ impl StepperMotor {
         (LinesVal([1, 0]), LinesVal([1, 0])),
         (LinesVal([0, 0]), LinesVal([1, 0])),
     ];
+
+    fn disable_pwm(&self) {
+        for pwm_address in Self::PWM_CHANNELS {
+            let path = format!("/sys/class/pwm/{}/pwm{}/enable", self.pwm_chip, pwm_address);
+            if let Err(e) = std::fs::write(&path, "0") {
+                tracing::warn!("could not disable stepper motor PWM at {path}: {e}");
+            }
+        }
+    }
 
     fn request_lines(chip: &mut Chip, lines: &[u32]) -> MultiLineHandle {
         chip.get_lines(lines)
