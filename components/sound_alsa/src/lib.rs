@@ -145,13 +145,10 @@ impl Component for AlsaPlayback {
                 })
                 .unwrap();
 
-            // hw_params leaves the stream prepared. With the boxes' USB card and kernel, a
-            // prepared stream already runs its USB endpoint, costing about 13% CPU in USB
-            // interrupts (#36). Stop it until the first stimulus; each playback prepares
-            // the stream again.
-            if let Err(e) = audio_dev.drop() {
-                tracing::warn!("sound-alsa could not stop the stream after setup: {e}");
-            }
+            // hw_params leaves the stream prepared, with its USB endpoint running: about
+            // 1000 interrupts a second on the boxes. Idle it until the first stimulus,
+            // which prepares the stream again.
+            tasklets::run_dry(&audio_dev, &mut io, config.channels);
 
             // shutdown() sets `stopping` and wakes both waits. A wait can also return
             // spuriously, so each one rechecks its condition.
@@ -245,20 +242,11 @@ impl Component for AlsaPlayback {
                 playback.store(0, Ordering::Release);
                 //audio_dev.drop().unwrap();
             }
-            // Stop the stream without playing out the buffer, then close the device here,
-            // while the controller is still running, rather than leaving it to the kernel
-            // at process exit.
-            tracing::debug!(
-                "sound-alsa stopping stream in state {:?}",
-                audio_dev.state()
-            );
-            if let Err(e) = audio_dev.drop() {
-                tracing::warn!("sound-alsa could not stop the stream at shutdown: {e}");
-            }
-            // Stopping a running stream starts cancelling its USB transfers without
-            // waiting for them. On the boxes' kernel, closing right after stopping a running
-            // stream has oopsed the USB host driver (#36). Waiting for the cancelled
-            // transfers to finish before closing is meant to avoid that.
+            // Close the device here, while the controller is still running, rather than
+            // leaving it to the kernel at process exit. Idle the stream first: closing
+            // while its USB endpoint runs has oopsed the boxes' kernel (#36).
+            tasklets::run_dry(&audio_dev, &mut io, config.channels);
+            // The driver cancels the endpoint's transfers without waiting for them.
             thread::sleep(Self::CLOSE_DELAY);
             tracing::debug!("sound-alsa closing device in state {:?}", audio_dev.state());
             drop(io);
@@ -463,7 +451,7 @@ impl Component for AlsaPlayback {
 
 impl AlsaPlayback {
     const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
-    const CLOSE_DELAY: Duration = Duration::from_millis(100);
+    const CLOSE_DELAY: Duration = Duration::from_millis(20);
 }
 
 pub mod proto {

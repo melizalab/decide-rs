@@ -218,6 +218,42 @@ pub fn get_hw_config<'a>(pcm: &'a PCM, config: &'a Config) -> Result<bool, Strin
     Ok(true)
 }
 
+/// Lets the stream run dry so the USB audio driver stops its endpoint.
+///
+/// On the boxes' kernel, closing the device while its USB endpoint is running has
+/// oopsed the USB host driver (#36). The endpoint runs from prepare() onward, and
+/// drop() on a stream that is prepared but not started doesn't stop it. Once a
+/// stimulus has played out, the endpoint goes quiet (the field check measured about
+/// 1 USB interrupt a second, against 1000 while prepared). So start a prepared
+/// stream with a little silence, stop writing, and give it time to run dry.
+pub fn run_dry(pcm: &PCM, io: &mut alsa::pcm::IO<i16>, channels: u32) {
+    match pcm.state() {
+        State::Prepared => {
+            // start_threshold is 1 frame, so writing starts the stream
+            let silence = vec![0i16; 256 * channels as usize];
+            if let Err(e) = io.writei(&silence) {
+                tracing::warn!("sound-alsa could not start the stream to idle it: {e}");
+                return;
+            }
+        }
+        State::Running | State::Draining => {}
+        state => {
+            tracing::debug!("sound-alsa stream already idle in state {state:?}");
+            return;
+        }
+    }
+    // The buffer holds 1024 frames, about 23 ms at 44.1 kHz. The kernel may go on
+    // reporting Running after the endpoint has gone quiet, so this waits for a
+    // state change or the deadline, whichever comes first.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(100);
+    while matches!(pcm.state(), State::Running | State::Draining)
+        && std::time::Instant::now() < deadline
+    {
+        thread::sleep(std::time::Duration::from_millis(5));
+    }
+    tracing::debug!("sound-alsa stream run dry, now in state {:?}", pcm.state());
+}
+
 pub fn playback_io(
     pcm: &PCM,
     io: &mut alsa::pcm::IO<i16>,
@@ -264,6 +300,10 @@ pub fn playback_io(
         _written = match io.writei(slice) {
             Ok(n) => n,
             Err(e) => {
+                if playback.load(Ordering::Acquire) != 1 {
+                    // Stopped or shutting down: leave the stream stopped (#36).
+                    break;
+                }
                 tracing::error!("Recovering from {}", e);
                 pcm.recover(e.errno() as std::os::raw::c_int, true)
                     .map_err(|_e| DecideError::Component {
@@ -290,6 +330,11 @@ pub fn playback_io(
                     .unwrap();
             }
             State::XRun => {
+                if playback.load(Ordering::Acquire) != 1 {
+                    // Stopped or shutting down: preparing would restart the USB endpoint
+                    // just before the stream is closed (#36).
+                    break;
+                }
                 tracing::warn!("underrun in audio output stream!, will call prepare()");
                 pcm.prepare()
                     .map_err(|_e| DecideError::Component {
