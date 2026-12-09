@@ -1,8 +1,9 @@
 use std::collections::HashMap;
 use std::ffi::OsString;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{mpsc as std_mpsc, Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use crate::tasklets::PlaybackError;
 use alsa::{pcm::PCM, Direction};
@@ -23,7 +24,8 @@ pub struct AlsaPlayback {
     playback_queue: Arc<Mutex<HashMap<OsString, (Vec<i16>, u32)>>>,
     state_sender: StateSender,
     import_switch: Arc<AtomicU32>,
-    shutdown: Option<(std::thread::JoinHandle<()>, std_mpsc::Sender<bool>)>,
+    stopping: Arc<AtomicBool>,
+    playback_thread: Option<thread::JoinHandle<()>>,
 }
 
 #[async_trait]
@@ -46,7 +48,8 @@ impl Component for AlsaPlayback {
             playback_queue: Arc::new(Mutex::new(HashMap::new())),
             state_sender,
             import_switch: Arc::new(AtomicU32::new(1)),
-            shutdown: None,
+            stopping: Arc::new(AtomicBool::new(false)),
+            playback_thread: None,
         }
     }
 
@@ -59,7 +62,7 @@ impl Component for AlsaPlayback {
         let sender = self.state_sender.clone();
         let queue = self.playback_queue.clone();
         let import_switch2 = self.import_switch.clone();
-        let (sd_tx, sd_rx) = std_mpsc::channel();
+        let stopping = self.stopping.clone();
 
         self.channels = match config.channels {
             1 => false,
@@ -139,19 +142,23 @@ impl Component for AlsaPlayback {
                 })
                 .unwrap();
 
+            // shutdown() sets `stopping` and wakes both waits. A wait can also return
+            // spuriously, so each one rechecks its condition.
             'stim: loop {
-                // Check shutdown
-                if sd_rx.try_recv().unwrap_err() == std_mpsc::TryRecvError::Disconnected {
-                    audio_dev.drain().expect("Draining PCM for shutdown.");
-                    audio_dev.drop().expect("Dropping PCM for shutdown");
-                    break;
-                };
-
                 // block & await completion of import - change to 0
-                wait(&import_switch2, 1);
+                while import_switch2.load(Ordering::Acquire) == 1
+                    && !stopping.load(Ordering::Acquire)
+                {
+                    wait(&import_switch2, 1);
+                }
                 // playback loop
                 // Block and await playback change to 1
-                wait(&playback, 0);
+                while playback.load(Ordering::Acquire) == 0 && !stopping.load(Ordering::Acquire) {
+                    wait(&playback, 0);
+                }
+                if stopping.load(Ordering::Acquire) {
+                    break 'stim;
+                }
                 tracing::info!("sound-alsa: starting playback!");
                 let stim = audio_id
                     .lock()
@@ -227,9 +234,18 @@ impl Component for AlsaPlayback {
                 playback.store(0, Ordering::Release);
                 //audio_dev.drop().unwrap();
             }
+            // Stop the stream without playing out the buffer, then close the device here,
+            // while the controller is still running, rather than leaving it to the kernel
+            // at process exit.
+            if let Err(e) = audio_dev.drop() {
+                tracing::warn!("sound-alsa could not stop the stream at shutdown: {e}");
+            }
+            drop(io);
+            drop(audio_dev);
+            tracing::debug!("sound-alsa playback thread stopped, device closed");
         });
         tracing::info!("sound-alsa initiated.");
-        self.shutdown = Some((handle, sd_tx));
+        self.playback_thread = Some(handle);
     }
 
     fn change_state(&mut self, state: Self::State) -> decide_protocol::Result<()> {
@@ -387,11 +403,40 @@ impl Component for AlsaPlayback {
     }
 
     async fn shutdown(&mut self) {
-        if let Some((handle, sender)) = self.shutdown.take() {
-            drop(sender);
-            drop(handle);
+        let Some(handle) = self.playback_thread.take() else {
+            return;
+        };
+        self.stopping.store(true, Ordering::Release);
+        // ends a playback in progress
+        self.playback.store(0, Ordering::Release);
+        let playback = self.playback.clone();
+        let import_switch = self.import_switch.clone();
+        let stopped = tokio::task::spawn_blocking(move || {
+            let deadline = Instant::now() + Self::SHUTDOWN_TIMEOUT;
+            // A wake can land just before the thread starts to wait, so keep waking it
+            // until it exits.
+            while !handle.is_finished() {
+                if Instant::now() >= deadline {
+                    return false;
+                }
+                wake_all(playback.as_ref());
+                wake_all(import_switch.as_ref());
+                thread::sleep(Duration::from_millis(10));
+            }
+            if handle.join().is_err() {
+                tracing::error!("sound-alsa playback thread panicked");
+            }
+            true
+        })
+        .await;
+        if !matches!(stopped, Ok(true)) {
+            tracing::error!("sound-alsa playback thread did not stop; the device is still open");
         }
     }
+}
+
+impl AlsaPlayback {
+    const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 }
 
 pub mod proto {
