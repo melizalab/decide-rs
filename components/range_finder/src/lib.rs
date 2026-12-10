@@ -2,11 +2,12 @@ use serde::Deserialize;
 use thiserror::Error;
 
 use async_trait::async_trait;
-use atomic_wait::{wait, wake_one};
+use atomic_wait::{wait, wake_all};
 use decide_protocol::{error::DecideError, Component, StateSender};
 use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
 use std::sync::{atomic::AtomicBool, Arc};
-use tokio::{self, sync::mpsc, task::JoinHandle};
+use std::time::Duration;
+use tokio::{self, task::JoinHandle};
 
 use hal::{delay, i2c};
 use i2cdev::linux::LinuxI2CBus;
@@ -20,7 +21,7 @@ pub struct TofSensor {
     blocking: Arc<AtomicBool>,
     range: Arc<[AtomicU16; 2]>,
     state_sender: StateSender,
-    shutdown: Option<(JoinHandle<()>, mpsc::Sender<bool>)>,
+    task: Option<JoinHandle<()>>,
 }
 
 pub struct Prox4040Sensor {
@@ -28,7 +29,7 @@ pub struct Prox4040Sensor {
     blocking: Arc<AtomicBool>,
     range: Arc<[AtomicU16; 2]>,
     state_sender: StateSender,
-    shutdown: Option<(JoinHandle<()>, mpsc::Sender<bool>)>,
+    task: Option<JoinHandle<()>>,
 }
 
 #[async_trait]
@@ -41,19 +42,18 @@ impl Component for TofSensor {
 
     fn new(config: Self::Config, state_sender: StateSender) -> Self {
         TofSensor {
-            polling: Arc::new(AtomicU32::new(1)),
+            polling: Arc::new(AtomicU32::new(POLLING_ON)),
             blocking: Arc::new(AtomicBool::new(false)),
             range: Arc::new([
                 AtomicU16::new(config.min_range),
                 AtomicU16::new(config.max_range),
             ]),
             state_sender,
-            shutdown: None,
+            task: None,
         }
     }
 
     async fn init(&mut self, config: Self::Config) {
-        let (shutdown_tx, mut shutdown_rx) = mpsc::channel(2);
         let sender = self.state_sender.clone();
 
         let obj_range = Arc::clone(&self.range);
@@ -101,13 +101,11 @@ impl Component for TofSensor {
             let mut rolling_range = NoSumSMA::<_, u16, 5>::new();
             let mut mean_range: u16;
             let mut error_count: u8 = 0;
-            'engine: loop {
-                if shutdown_rx.try_recv().unwrap_err() == mpsc::error::TryRecvError::Disconnected {
-                    break 'engine;
-                };
-                wait(&obj_polling, 0);
+            // Ranging is stopped whenever polling is off, so the sensor is idle when
+            // the task exits.
+            while wait_for_polling(&obj_polling) {
                 sensor.start_ranging().await.unwrap();
-                'measure: while obj_polling.load(Ordering::Acquire) == 1 {
+                'measure: while obj_polling.load(Ordering::Acquire) == POLLING_ON {
                     match sensor.measure().await {
                         Err(_e) => {
                             tracing::warn!("measure invalid! {_e}");
@@ -150,19 +148,24 @@ impl Component for TofSensor {
                         }
                     }
                 }
-                sensor.stop_ranging().await.unwrap();
+                if let Err(e) = sensor.stop_ranging().await {
+                    tracing::error!("rangefinder vl53l4cd could not stop ranging: {e:?}");
+                }
             }
+            tracing::debug!("rangefinder vl53l4cd task stopped");
         });
-        self.shutdown = Some((trip_handle, shutdown_tx));
+        self.task = Some(trip_handle);
         tracing::info!("rangefinder vl53l4cd initiated.");
     }
 
     fn change_state(&mut self, state: Self::State) -> decide_protocol::Result<()> {
-        match state.polling {
-            true => self.polling.store(1, Ordering::Release),
-            false => self.polling.store(0, Ordering::Release),
+        let polling = if state.polling {
+            POLLING_ON
+        } else {
+            POLLING_OFF
         };
-        wake_one(self.polling.as_ref());
+        self.polling.store(polling, Ordering::Release);
+        wake_all(self.polling.as_ref());
         Ok(())
     }
 
@@ -172,10 +175,7 @@ impl Component for TofSensor {
     }
 
     fn get_state(&self) -> Self::State {
-        let polling: bool = match self.polling.load(Ordering::Relaxed) {
-            1 => true,
-            _ => false,
-        };
+        let polling = self.polling.load(Ordering::Relaxed) == POLLING_ON;
         Self::State {
             polling,
             blocking: self.blocking.load(Ordering::Relaxed),
@@ -187,10 +187,8 @@ impl Component for TofSensor {
     }
 
     async fn shutdown(&mut self) {
-        if let Some((handle, sender)) = self.shutdown.take() {
-            drop(sender);
-            handle.abort();
-            handle.await.unwrap_err();
+        if let Some(task) = self.task.take() {
+            stop_task("vl53l4cd", &self.polling, task).await;
         }
     }
 }
@@ -205,19 +203,18 @@ impl Component for Prox4040Sensor {
 
     fn new(config: Self::Config, state_sender: StateSender) -> Self {
         Prox4040Sensor {
-            polling: Arc::new(AtomicU32::new(1)),
+            polling: Arc::new(AtomicU32::new(POLLING_ON)),
             blocking: Arc::new(AtomicBool::new(false)),
             range: Arc::new([
                 AtomicU16::new(config.min_range),
                 AtomicU16::new(config.max_range),
             ]),
             state_sender,
-            shutdown: None,
+            task: None,
         }
     }
 
     async fn init(&mut self, config: Self::Config) {
-        let (shutdown_tx, mut shutdown_rx) = mpsc::channel(2);
         let sender = self.state_sender.clone();
 
         let obj_range = Arc::clone(&self.range);
@@ -297,12 +294,8 @@ impl Component for Prox4040Sensor {
             let mut rolling_range = NoSumSMA::<_, u16, 5>::new();
             let mut mean_range: u16;
 
-            loop {
-                if shutdown_rx.try_recv().unwrap_err() == mpsc::error::TryRecvError::Disconnected {
-                    break;
-                };
-                wait(&obj_polling, 0);
-                while obj_polling.load(Ordering::Acquire) == 1 {
+            while wait_for_polling(&obj_polling) {
+                while obj_polling.load(Ordering::Acquire) == POLLING_ON {
                     let distance = sensor.get_proximity().await.unwrap();
                     rolling_range.add_sample(distance);
                     mean_range = rolling_range.get_average();
@@ -329,20 +322,27 @@ impl Component for Prox4040Sensor {
                     }
                 }
             }
+            // Stop the proximity measurements, and with them the IR LED's pulses.
+            if let Err(e) = sensor.enable_proximity(false).await {
+                tracing::error!("rangefinder vcnl4040 could not disable proximity: {e:?}");
+            }
+            tracing::debug!("rangefinder vcnl4040 task stopped");
         });
-        self.shutdown = Some((trip_handle, shutdown_tx));
+        self.task = Some(trip_handle);
         tracing::info!("rangefinder vcnl4040 initiated.");
     }
 
     fn change_state(&mut self, state: Self::State) -> decide_protocol::Result<()> {
-        match state.polling {
-            true => self.polling.store(1, Ordering::Release),
-            false => self.polling.store(0, Ordering::Release),
+        let polling = if state.polling {
+            POLLING_ON
+        } else {
+            POLLING_OFF
         };
+        self.polling.store(polling, Ordering::Release);
         // block_on(
         //     Self::send_state(&Self::State { polling: true, blocking: false }, &self.state_sender.clone())
         // );
-        wake_one(self.polling.as_ref());
+        wake_all(self.polling.as_ref());
         Ok(())
     }
 
@@ -352,10 +352,7 @@ impl Component for Prox4040Sensor {
     }
 
     fn get_state(&self) -> Self::State {
-        let polling: bool = match self.polling.load(Ordering::Relaxed) {
-            1 => true,
-            _ => false,
-        };
+        let polling = self.polling.load(Ordering::Relaxed) == POLLING_ON;
         Self::State {
             polling,
             blocking: self.blocking.load(Ordering::Relaxed),
@@ -367,10 +364,53 @@ impl Component for Prox4040Sensor {
     }
 
     async fn shutdown(&mut self) {
-        if let Some((handle, sender)) = self.shutdown.take() {
-            drop(sender);
-            handle.abort();
-            handle.await.unwrap_err();
+        if let Some(task) = self.task.take() {
+            stop_task("vcnl4040", &self.polling, task).await;
+        }
+    }
+}
+
+// Values of `polling`. The sensor task waits while it is POLLING_OFF; shutdown sets
+// POLLING_STOP, which no client can set, so the task exits whatever state it was in.
+const POLLING_OFF: u32 = 0;
+const POLLING_ON: u32 = 1;
+const POLLING_STOP: u32 = 2;
+
+// Longer than a VL53L4CD measurement at the largest timing budget (200 ms).
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Blocks while polling is off. Returns true when polling is on, and false once
+/// shutdown has begun.
+///
+/// This blocks the runtime thread it runs on, as the sensor tasks always have; an
+/// async wait belongs with the component rework (#28).
+fn wait_for_polling(polling: &AtomicU32) -> bool {
+    loop {
+        match polling.load(Ordering::Acquire) {
+            // returns at once if polling has changed since the load
+            POLLING_OFF => wait(polling, POLLING_OFF),
+            POLLING_ON => return true,
+            _ => return false,
+        }
+    }
+}
+
+/// Tells a sensor task to stop and waits for it to exit.
+///
+/// The task can't be cancelled with `abort()` alone: while polling is off it is
+/// blocked in a futex wait, and the VCNL4040's I2C reads block without yielding.
+/// So it is asked to stop and given time to finish (#33).
+async fn stop_task(sensor: &str, polling: &AtomicU32, mut task: JoinHandle<()>) {
+    polling.store(POLLING_STOP, Ordering::Release);
+    wake_all(polling);
+    match tokio::time::timeout(SHUTDOWN_TIMEOUT, &mut task).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => tracing::error!("rangefinder {sensor} task failed: {e}"),
+        Err(_) => {
+            task.abort();
+            tracing::error!(
+                "rangefinder {sensor} task did not stop within {SHUTDOWN_TIMEOUT:?}; the sensor may still be measuring"
+            );
         }
     }
 }
@@ -396,4 +436,66 @@ pub enum TofError {
     I2CError { tag: String },
     #[error("too many invalid readings from device.")]
     MeasureError,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    /// Spawns a stand-in for a sensor task: it waits like the real tasks, "measures"
+    /// while polling is on, and records when it exits.
+    fn spawn_sensor_task(polling: &Arc<AtomicU32>) -> (JoinHandle<()>, Arc<AtomicBool>) {
+        let polling = Arc::clone(polling);
+        let exited = Arc::new(AtomicBool::new(false));
+        let task_exited = Arc::clone(&exited);
+        let task = tokio::spawn(async move {
+            while wait_for_polling(&polling) {
+                while polling.load(Ordering::Acquire) == POLLING_ON {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            }
+            task_exited.store(true, Ordering::Release);
+        });
+        (task, exited)
+    }
+
+    async fn assert_stops_promptly(polling: &Arc<AtomicU32>) {
+        let (task, exited) = spawn_sensor_task(polling);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let start = Instant::now();
+        stop_task("test", polling, task).await;
+        let stopped = exited.load(Ordering::Acquire);
+        if !stopped {
+            // A task left in the futex wait holds its runtime thread, and dropping the
+            // runtime would wait for it forever: wake it so the test fails, not hangs.
+            wake_all(polling.as_ref());
+        }
+        assert!(stopped, "task did not exit");
+        assert!(start.elapsed() < Duration::from_millis(500));
+    }
+
+    // The case in #33: before the fix, shutdown never returned.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stops_while_polling_is_off() {
+        assert_stops_promptly(&Arc::new(AtomicU32::new(POLLING_OFF))).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stops_while_polling_is_on() {
+        assert_stops_promptly(&Arc::new(AtomicU32::new(POLLING_ON))).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn turning_polling_on_wakes_the_task() {
+        let polling = Arc::new(AtomicU32::new(POLLING_OFF));
+        let waiter = Arc::clone(&polling);
+        let woken = tokio::task::spawn_blocking(move || wait_for_polling(&waiter));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!woken.is_finished());
+        polling.store(POLLING_ON, Ordering::Release);
+        wake_all(polling.as_ref());
+        let on = tokio::time::timeout(Duration::from_secs(1), woken).await;
+        assert!(matches!(on, Ok(Ok(true))));
+    }
 }
