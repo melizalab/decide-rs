@@ -16,6 +16,33 @@ use simple_moving_average::{NoSumSMA, SMA};
 use vcnl4040::{LedCurrent, LedDutyCycle, ProximityIntegrationTime, Vcnl4040};
 use vl53l4cd::Vl53l4cd;
 
+/// Runs a sensor operation, trying again up to `I2C_ATTEMPTS` times in all if it
+/// fails, and evaluates to the last error if every attempt fails. `$op` is a
+/// future, created afresh for each attempt. (A macro rather than a function taking
+/// an async closure, whose future `tokio::spawn` can't prove is `Send`.)
+macro_rules! retry {
+    ($what:expr, $op:expr) => {{
+        let mut attempt = 1;
+        loop {
+            match $op.await {
+                Ok(value) => break Ok(value),
+                Err(e) if attempt < I2C_ATTEMPTS => {
+                    tracing::warn!(
+                        "rangefinder {} failed (attempt {attempt} of {I2C_ATTEMPTS}): {e:?}",
+                        $what
+                    );
+                    attempt += 1;
+                    tokio::time::sleep(RETRY_DELAY).await;
+                }
+                Err(e) => {
+                    tracing::error!("rangefinder {} failed {I2C_ATTEMPTS} times: {e:?}", $what);
+                    break Err(e);
+                }
+            }
+        }
+    }};
+}
+
 pub struct TofSensor {
     polling: Arc<AtomicU32>,
     blocking: Arc<AtomicBool>,
@@ -78,9 +105,7 @@ impl Component for TofSensor {
             let timing = vec![config.budget.clamp(10, 200), config.interval];
             let mut blocking = false;
 
-            sensor
-                .init()
-                .await
+            retry!("vl53l4cd init", async { sensor.init().await })
                 .map_err(|_e| DecideError::Component {
                     source: TofError::I2CError {
                         tag: "init".to_string(),
@@ -88,37 +113,44 @@ impl Component for TofSensor {
                     .into(),
                 })
                 .unwrap();
-            sensor
-                .set_range_timing(timing[0], timing[1])
-                .await
-                .map_err(|_e| DecideError::Component {
-                    source: TofError::I2CError {
-                        tag: "set_range_timing".to_string(),
-                    }
-                    .into(),
-                })
-                .unwrap();
+            retry!("vl53l4cd set_range_timing", async {
+                sensor.set_range_timing(timing[0], timing[1]).await
+            })
+            .map_err(|_e| DecideError::Component {
+                source: TofError::I2CError {
+                    tag: "set_range_timing".to_string(),
+                }
+                .into(),
+            })
+            .unwrap();
             let mut rolling_range = NoSumSMA::<_, u16, 5>::new();
             let mut mean_range: u16;
-            let mut error_count: u8 = 0;
+            let mut errors = ErrorCount::default();
             // Ranging is stopped whenever polling is off, so the sensor is idle when
             // the task exits.
             while wait_for_polling(&obj_polling) {
-                sensor.start_ranging().await.unwrap();
+                // Stop before trying again, in case the sensor started ranging and a
+                // later transfer failed.
+                retry!("vl53l4cd start_ranging", async {
+                    let started = sensor.start_ranging().await;
+                    if started.is_err() {
+                        let _ = sensor.stop_ranging().await;
+                    }
+                    started
+                })
+                .unwrap();
                 'measure: while obj_polling.load(Ordering::Acquire) == POLLING_ON {
                     match sensor.measure().await {
-                        Err(_e) => {
-                            tracing::warn!("measure invalid! {_e}");
-                            if error_count + 1 > 20 {
+                        Err(e) => {
+                            tracing::warn!("rangefinder vl53l4cd measurement failed: {e:?}");
+                            if errors.exceeded() {
                                 panic!("{}", &TofError::MeasureError);
-                            } else {
-                                error_count += 1;
-                                continue 'measure;
                             }
+                            continue 'measure;
                         }
                         Ok(measure) => {
+                            errors.reset();
                             if measure.is_valid() {
-                                error_count = 0;
                                 rolling_range.add_sample(measure.distance);
                                 mean_range = rolling_range.get_average();
                                 if (mean_range > range[0]) & (mean_range < range[1]) & (!blocking) {
@@ -239,9 +271,7 @@ impl Component for Prox4040Sensor {
                 .collect::<Vec<u16>>();
             let mut blocking = false;
 
-            sensor
-                .init(false)
-                .await
+            retry!("vcnl4040 init", async { sensor.init(false).await })
                 .map_err(|_e| DecideError::Component {
                     source: TofError::I2CError {
                         tag: "init".to_string(),
@@ -249,54 +279,73 @@ impl Component for Prox4040Sensor {
                     .into(),
                 })
                 .unwrap();
-            sensor
-                .enable_proximity(true)
-                .await
-                .map_err(|_e| DecideError::Component {
-                    source: TofError::I2CError {
-                        tag: "init".to_string(),
-                    }
-                    .into(),
-                })
-                .unwrap();
+            retry!("vcnl4040 enable_proximity", async {
+                sensor.enable_proximity(true).await
+            })
+            .map_err(|_e| DecideError::Component {
+                source: TofError::I2CError {
+                    tag: "init".to_string(),
+                }
+                .into(),
+            })
+            .unwrap();
 
-            sensor
-                .set_proximity_led_current(LedCurrent::Current100mA)
-                .await
-                .map_err(|_e| DecideError::Component {
-                    source: TofError::I2CError {
-                        tag: "set current".to_string(),
-                    }
-                    .into(),
-                })
-                .unwrap();
-            sensor
-                .set_proximity_led_duty_cycle(LedDutyCycle::Duty1_160)
-                .await
-                .map_err(|_e| DecideError::Component {
-                    source: TofError::I2CError {
-                        tag: "set duty cycle".to_string(),
-                    }
-                    .into(),
-                })
-                .unwrap();
-            sensor
-                .set_proximity_integration_time(ProximityIntegrationTime::Time2T)
-                .await
-                .map_err(|_e| DecideError::Component {
-                    source: TofError::I2CError {
-                        tag: "set integration time".to_string(),
-                    }
-                    .into(),
-                })
-                .unwrap();
+            retry!("vcnl4040 set_proximity_led_current", async {
+                sensor
+                    .set_proximity_led_current(LedCurrent::Current100mA)
+                    .await
+            })
+            .map_err(|_e| DecideError::Component {
+                source: TofError::I2CError {
+                    tag: "set current".to_string(),
+                }
+                .into(),
+            })
+            .unwrap();
+            retry!("vcnl4040 set_proximity_led_duty_cycle", async {
+                sensor
+                    .set_proximity_led_duty_cycle(LedDutyCycle::Duty1_160)
+                    .await
+            })
+            .map_err(|_e| DecideError::Component {
+                source: TofError::I2CError {
+                    tag: "set duty cycle".to_string(),
+                }
+                .into(),
+            })
+            .unwrap();
+            retry!("vcnl4040 set_proximity_integration_time", async {
+                sensor
+                    .set_proximity_integration_time(ProximityIntegrationTime::Time2T)
+                    .await
+            })
+            .map_err(|_e| DecideError::Component {
+                source: TofError::I2CError {
+                    tag: "set integration time".to_string(),
+                }
+                .into(),
+            })
+            .unwrap();
 
             let mut rolling_range = NoSumSMA::<_, u16, 5>::new();
             let mut mean_range: u16;
+            let mut errors = ErrorCount::default();
 
             while wait_for_polling(&obj_polling) {
                 while obj_polling.load(Ordering::Acquire) == POLLING_ON {
-                    let distance = sensor.get_proximity().await.unwrap();
+                    let distance = match sensor.get_proximity().await {
+                        Ok(distance) => {
+                            errors.reset();
+                            distance
+                        }
+                        Err(e) => {
+                            tracing::warn!("rangefinder vcnl4040 measurement failed: {e:?}");
+                            if errors.exceeded() {
+                                panic!("{}", &TofError::MeasureError);
+                            }
+                            continue;
+                        }
+                    };
                     rolling_range.add_sample(distance);
                     mean_range = rolling_range.get_average();
                     if (mean_range > range[0]) & (mean_range < range[1]) & (!blocking) {
@@ -379,6 +428,31 @@ const POLLING_STOP: u32 = 2;
 // Longer than a VL53L4CD measurement at the largest timing budget (200 ms).
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
+// A sensor occasionally fails to acknowledge a single transfer and then carries on
+// normally, so failed I2C operations are retried before the task gives up.
+const I2C_ATTEMPTS: u32 = 3;
+const RETRY_DELAY: Duration = Duration::from_millis(10);
+// Consecutive failed measurements before the task gives up.
+const MAX_CONSECUTIVE_ERRORS: u8 = 20;
+
+/// Counts consecutive failed measurements. Any successful read resets the count,
+/// whether or not the measurement is valid.
+#[derive(Default)]
+struct ErrorCount(u8);
+
+impl ErrorCount {
+    fn reset(&mut self) {
+        self.0 = 0;
+    }
+
+    /// Records a failure, and returns true once more than `MAX_CONSECUTIVE_ERRORS`
+    /// have failed in a row.
+    fn exceeded(&mut self) -> bool {
+        self.0 = self.0.saturating_add(1);
+        self.0 > MAX_CONSECUTIVE_ERRORS
+    }
+}
+
 /// Blocks while polling is off. Returns true when polling is on, and false once
 /// shutdown has begun.
 ///
@@ -434,7 +508,7 @@ pub enum TofError {
     InvalidFs { path: String },
     #[error("error accessing I2C device for {tag:?}")]
     I2CError { tag: String },
-    #[error("too many invalid readings from device.")]
+    #[error("too many consecutive failed measurements from device.")]
     MeasureError,
 }
 
@@ -497,5 +571,52 @@ mod tests {
         wake_all(polling.as_ref());
         let on = tokio::time::timeout(Duration::from_secs(1), woken).await;
         assert!(matches!(on, Ok(Ok(true))));
+    }
+
+    #[tokio::test]
+    async fn retry_recovers_from_failed_attempts() {
+        let mut calls = 0;
+        let result: Result<u32, &str> = retry!("test", async {
+            calls += 1;
+            if calls < I2C_ATTEMPTS {
+                Err("nack")
+            } else {
+                Ok(calls)
+            }
+        });
+        assert_eq!(result, Ok(I2C_ATTEMPTS));
+    }
+
+    #[tokio::test]
+    async fn retry_gives_up_after_the_last_attempt() {
+        let mut calls = 0;
+        let result: Result<(), &str> = retry!("test", async {
+            calls += 1;
+            Err("nack")
+        });
+        assert_eq!(result, Err("nack"));
+        assert_eq!(calls, I2C_ATTEMPTS);
+    }
+
+    #[test]
+    fn error_count_is_exceeded_after_the_maximum() {
+        let mut errors = ErrorCount::default();
+        for _ in 0..MAX_CONSECUTIVE_ERRORS {
+            assert!(!errors.exceeded());
+        }
+        assert!(errors.exceeded());
+    }
+
+    // Failures separated by successful reads never add up to the limit. Before, only
+    // a valid measurement reset the count.
+    #[test]
+    fn successful_reads_reset_the_error_count() {
+        let mut errors = ErrorCount::default();
+        for _ in 0..3 {
+            for _ in 0..MAX_CONSECUTIVE_ERRORS {
+                assert!(!errors.exceeded());
+            }
+            errors.reset();
+        }
     }
 }
