@@ -27,6 +27,10 @@ struct CliArgs {
     /// without touching any hardware, then exit: 0 if it is valid, 1 if not
     #[argh(option)]
     check_config: Option<PathBuf>,
+    /// print the JSON Schema for components files, for editors and other tools,
+    /// then exit
+    #[argh(switch)]
+    config_schema: bool,
 }
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 10)]
@@ -36,6 +40,13 @@ async fn main() -> anyhow::Result<()> {
         clap_vergen::print!((clap_vergen::Version { json: true }));
         std::process::exit(0)
     };
+    if args.config_schema {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&decide_core::components_schema())?
+        );
+        std::process::exit(0);
+    }
     if let Some(path) = args.check_config {
         std::process::exit(check_config(&path));
     }
@@ -92,19 +103,23 @@ async fn main() -> anyhow::Result<()> {
 /// Prints what's wrong with the components file at `path`, if anything, and
 /// returns the exit status.
 fn check_config(path: &Path) -> i32 {
-    let problems = std::fs::File::open(path)
+    let report = std::fs::File::open(path)
         .with_context(|| format!("could not open {}", path.display()))
         .and_then(decide_core::check_config);
-    match problems {
-        Ok(problems) if problems.is_empty() => {
-            println!("{}: ok", path.display());
-            0
-        }
-        Ok(problems) => {
-            for problem in &problems {
-                println!("{}: {}", path.display(), problem);
+    match report {
+        Ok(report) => {
+            for warning in &report.warnings {
+                println!("{}: warning: {}", path.display(), warning);
             }
-            1
+            for error in &report.errors {
+                println!("{}: {}", path.display(), error);
+            }
+            if report.errors.is_empty() {
+                println!("{}: ok", path.display());
+                0
+            } else {
+                1
+            }
         }
         Err(e) => {
             println!("{}: {:#}", path.display(), e);

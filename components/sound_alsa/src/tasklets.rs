@@ -2,6 +2,7 @@ use alsa::pcm::{Access, Format, HwParams, State, PCM};
 use atomic_wait::wake_all;
 use decide_protocol::error::DecideError;
 use expanduser::expanduser;
+use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json;
 use sndfile;
@@ -362,12 +363,19 @@ pub fn playback_io(
     Ok(true)
 }
 
-#[derive(Deserialize)]
+/// Configuration for sound playback (`AlsaPlayback`) on an ALSA device.
+#[derive(Deserialize, JsonSchema)]
+#[schemars(rename = "AlsaPlaybackConfig")]
 pub struct Config {
+    /// The ALSA PCM device to play to, e.g. plughw:1.
     pub audio_device: String,
+    /// The ALSA card whose PCM mixer control sets the volume, e.g. hw:1.
     pub card: String,
+    /// The playback volume, 0-100.
     pub volume: u32,
+    /// The playback sample rate in Hz, e.g. 44100.
     pub sample_rate: u32,
+    /// 1 for mono or 2 for stereo; any other value logs an error and plays mono.
     pub channels: u32,
 }
 

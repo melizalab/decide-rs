@@ -1,6 +1,7 @@
 use async_trait::async_trait;
 use decide_protocol::{error::DecideError, Component, StateSender};
 use gpio_cdev::{Chip, LineRequestFlags};
+use schemars::JsonSchema;
 use serde::Deserialize;
 use thiserror::Error;
 
@@ -34,14 +35,21 @@ pub struct RGBLed {
     task: Option<JoinHandle<()>>,
 }
 
-#[derive(Deserialize)]
+/// Configuration for an RGB cue LED (`RGBLed`) on three GPIO lines.
+#[derive(Deserialize, JsonSchema)]
 pub struct RGBLedConfig {
+    /// The GPIO chip the LED's lines are on, e.g. /dev/gpiochip4.
     gpio_chip: String,
+    /// The offsets of the LED's blue, red and green lines on `gpio_chip`, in that
+    /// order, e.g. [0, 3, 6].
     gpio_lines: [u32; 3],
 }
-#[derive(Deserialize)]
+/// Configuration for a single-color cue LED (`MonoLed`) on one GPIO line.
+#[derive(Deserialize, JsonSchema)]
 pub struct MonoLedConfig {
+    /// The GPIO chip the LED's line is on, e.g. /dev/gpiochip4.
     gpio_chip: String,
+    /// The offset of the LED's line on `gpio_chip`, e.g. 8.
     gpio_line: u32,
 }
 

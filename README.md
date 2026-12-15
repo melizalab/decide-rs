@@ -15,7 +15,9 @@ The source for the controller is organized into several modular crates so that i
 Since this workspace only contains a single binary crate, `decide-core`, you can use `cargo build` and `cargo run` as normal. If you want to set feature flags (e.g. `dummy-mode`, see [decide-core/src/lib.rs] for details), you can pass them from the command line, like
 `cargo run --features dummy-mode`.
 
-The controller reads its components from `~/.config/decide/components.yml` and refuses to start if any component's configuration is invalid or its hardware can't be set up. To check a components file without starting the controller or touching any hardware, run `decide-core --check-config <file>`. It reports each component with an unknown driver or an invalid configuration, and exits with status 0 if the file is valid and 1 if not.
+The controller reads its components from `~/.config/decide/components.yml` and refuses to start if any component's configuration is invalid or its hardware can't be set up. To check a components file without starting the controller or touching any hardware, run `decide-core --check-config <file>`. It reports each component with an unknown driver or an invalid configuration, and exits with status 0 if the file is valid and 1 if not. It also warns about likely mistakes the controller ignores: a component name used twice, of which only the last is used, and keys a driver doesn't have.
+
+`decide-core --config-schema` prints a JSON Schema for components files, generated from each component's configuration type and its doc comments. Editors with a YAML language server (VS Code, Neovim, Helix) use it for completion, help on hover and live errors: save it, e.g. as `components.schema.json`, and put `# yaml-language-server: $schema=components.schema.json` at the top of `components.yml`.
 
 Stop the controller with Ctrl-C or SIGTERM (e.g., `systemctl stop`). It stops accepting requests, shuts down each component, and exits. A second signal exits immediately without waiting for components.
 

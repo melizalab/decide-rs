@@ -148,6 +148,17 @@ macro_rules! impl_components {
                     }
                 }
 
+                /// The JSON Schema of each driver's configuration, in the order the
+                /// drivers are listed, generated from its `Config` type.
+                pub fn config_schemas() -> Vec<(&'static str, schemars::Schema)> {
+                    vec![$(
+                        (
+                            stringify!($component),
+                            schemars::schema_for!(<types::$component as Component>::Config),
+                        ),
+                    )*]
+                }
+
                 /// Checks that `config` is a valid configuration for `driver_name`,
                 /// with the same parsing as `from_name` but without creating the
                 /// component, so no hardware is touched.

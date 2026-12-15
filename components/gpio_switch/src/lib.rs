@@ -2,6 +2,7 @@ use async_trait::async_trait;
 use decide_protocol::{error::DecideError, Component, StateSender};
 use futures::stream::StreamExt;
 use gpio_cdev::{AsyncLineEventHandle, Chip, EventRequestFlags, EventType, LineRequestFlags};
+use schemars::JsonSchema;
 use serde::Deserialize;
 use thiserror::Error;
 use tokio::{self, task::JoinHandle, time::Duration};
@@ -11,9 +12,12 @@ pub struct GpioSwitch {
     task_handle: Option<JoinHandle<()>>,
 }
 
-#[derive(Deserialize)]
+/// Configuration for a switch on a GPIO line (`GpioSwitch`), such as a lever.
+#[derive(Deserialize, JsonSchema)]
 pub struct SwitchConfig {
+    /// The GPIO chip the switch's line is on, e.g. /dev/gpiochip0.
     chip: String,
+    /// The offset of the switch's line on `chip`.
     line: u32,
 }
 
