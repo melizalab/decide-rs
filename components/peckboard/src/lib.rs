@@ -6,17 +6,20 @@ use gpio_cdev::{
 };
 use serde::Deserialize;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 use thiserror::Error;
 use tokio::{self, task::JoinHandle, time::Duration};
 
 pub struct PeckboardKeys {
     state_sender: StateSender,
     task_handle: Option<JoinHandle<()>>,
+    last_state: Arc<Mutex<proto::KeyState>>,
 }
 
 pub struct FinchboardKeys {
     state_sender: StateSender,
     task_handle: Option<JoinHandle<()>>,
+    last_state: Arc<Mutex<proto::KeyState>>,
 }
 
 #[async_trait]
@@ -34,11 +37,13 @@ impl Component for PeckboardKeys {
         PeckboardKeys {
             state_sender: sender,
             task_handle: None,
+            last_state: Arc::new(Mutex::new(proto::KeyState::default())),
         }
     }
 
     async fn init(&mut self, config: Self::Config) {
         let sender = self.state_sender.clone();
+        let last_state = self.last_state.clone();
 
         self.task_handle = Some(tokio::spawn(async move {
             let mut chip2 = Chip::new(&config.interrupt_chip)
@@ -141,19 +146,29 @@ impl Component for PeckboardKeys {
                                     source: PeckError::GpioLineGetError.into(),
                                 })
                                 .unwrap();
+                            let state = Self::State {
+                                peck_left: values[2] != 0,
+                                peck_center: values[1] != 0,
+                                peck_right: values[0] != 0,
+                            };
+                            let changed = record_state(&last_state, &state);
+                            // A release is recorded for get_state but not published.
                             if values.iter().all(|&i| i == 0) {
+                                tracing::debug!(
+                                    "peck-key interrupted - all keys up, not published"
+                                );
                                 continue 'poll;
-                            } else {
+                            } else if changed {
                                 tracing::info!(
                                     "peck-key interrupted - [right, center, left] values {:?}",
                                     values
                                 );
-                                let state = Self::State {
-                                    peck_left: values[2] != 0,
-                                    peck_center: values[1] != 0,
-                                    peck_right: values[0] != 0,
-                                };
                                 Self::send_state(&state, &sender);
+                            } else {
+                                tracing::debug!(
+                                    "peck-key interrupted - [right, center, left] values {:?}, unchanged",
+                                    values
+                                );
                             }
                         }
                     }
@@ -185,11 +200,7 @@ impl Component for PeckboardKeys {
     }
 
     fn get_state(&self) -> Self::State {
-        Self::State {
-            peck_left: false,
-            peck_center: false,
-            peck_right: false,
-        }
+        self.last_state.lock().unwrap().clone()
     }
 
     fn get_parameters(&self) -> Self::Params {
@@ -220,11 +231,13 @@ impl Component for FinchboardKeys {
         FinchboardKeys {
             state_sender: sender,
             task_handle: None,
+            last_state: Arc::new(Mutex::new(proto::KeyState::default())),
         }
     }
 
     async fn init(&mut self, config: Self::Config) {
         let sender = self.state_sender.clone();
+        let last_state = self.last_state.clone();
 
         self.task_handle = Some(tokio::spawn(async move {
             let mut int_chip = Chip::new(&config.interrupt_chip)
@@ -334,17 +347,27 @@ impl Component for FinchboardKeys {
                                 })
                                 .unwrap();
 
-                            tracing::info!(
-                                "finchboard key interrupt - left key: {:?} - right key: {:?}",
-                                left_vals,
-                                right_vals
-                            );
                             let state = Self::State {
                                 peck_left: left_vals.iter().any(|&i| i == 1),
                                 peck_center: false,
                                 peck_right: right_vals.iter().any(|&i| i == 1),
                             };
-                            Self::send_state(&state, &sender);
+                            // The interrupt line also falls for the PCF8575's other
+                            // inputs, and for the rangefinder if JP2 is bridged (#50).
+                            if record_state(&last_state, &state) {
+                                tracing::info!(
+                                    "finchboard key interrupt - left key: {:?} - right key: {:?}",
+                                    left_vals,
+                                    right_vals
+                                );
+                                Self::send_state(&state, &sender);
+                            } else {
+                                tracing::debug!(
+                                    "finchboard key interrupt - left key: {:?} - right key: {:?}, unchanged",
+                                    left_vals,
+                                    right_vals
+                                );
+                            }
                         }
                     },
                     None => {
@@ -374,11 +397,7 @@ impl Component for FinchboardKeys {
     }
 
     fn get_state(&self) -> Self::State {
-        Self::State {
-            peck_left: false,
-            peck_center: false,
-            peck_right: false,
-        }
+        self.last_state.lock().unwrap().clone()
     }
 
     fn get_parameters(&self) -> Self::Params {
@@ -390,6 +409,19 @@ impl Component for FinchboardKeys {
             task_handle.abort();
             assert!(task_handle.await.unwrap_err().is_cancelled());
         }
+    }
+}
+
+/// Stores `state` as the keys' last read state, for `get_state` (#53). Returns
+/// whether it differs from the previous read, so that unchanged reads aren't
+/// published (#50).
+fn record_state(last_state: &Mutex<proto::KeyState>, state: &proto::KeyState) -> bool {
+    let mut last = last_state.lock().unwrap();
+    if *last == *state {
+        false
+    } else {
+        *last = state.clone();
+        true
     }
 }
 
@@ -429,4 +461,36 @@ pub enum PeckError {
     GpioLineGetError,
     #[error("could not get async handle for gpio line {line:?}")]
     GpioAsyncLineError { line: u32 },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn keys(left: bool, center: bool, right: bool) -> proto::KeyState {
+        proto::KeyState {
+            peck_left: left,
+            peck_center: center,
+            peck_right: right,
+        }
+    }
+
+    #[test]
+    fn record_state_reports_only_changes() {
+        let last = Mutex::new(proto::KeyState::default());
+        // keys start up, so an all-up read is not a change
+        assert!(!record_state(&last, &keys(false, false, false)));
+        assert!(record_state(&last, &keys(true, false, false)));
+        assert!(!record_state(&last, &keys(true, false, false)));
+        assert!(record_state(&last, &keys(true, false, true)));
+        assert!(record_state(&last, &keys(false, false, false)));
+        assert_eq!(*last.lock().unwrap(), keys(false, false, false));
+    }
+
+    #[test]
+    fn record_state_keeps_the_last_read() {
+        let last = Mutex::new(proto::KeyState::default());
+        record_state(&last, &keys(false, true, false));
+        assert_eq!(*last.lock().unwrap(), keys(false, true, false));
+    }
 }
