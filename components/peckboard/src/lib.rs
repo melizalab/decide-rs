@@ -290,39 +290,33 @@ impl Component for FinchboardKeys {
                     .into(),
                 })
                 .unwrap();
-            let left_handles: MultiLineHandle = dev_chip
-                .get_lines(&config.left_offsets)
+            // All the beam lines in one request, left then right, so that each
+            // interrupt reads the PCF8575 once and samples both sides together (#55).
+            let beam_offsets: Vec<u32> = config
+                .left_offsets
+                .iter()
+                .chain(&config.right_offsets)
+                .copied()
+                .collect();
+            let n_left = config.left_offsets.len();
+            let beam_handles: MultiLineHandle = dev_chip
+                .get_lines(&beam_offsets)
                 .map_err(|_e| DecideError::Component {
                     source: PeckError::GpioLineReqError {
                         dev: config.device_chip.clone(),
-                        lines: config.left_offsets.clone(),
+                        lines: beam_offsets.clone(),
                     }
                     .into(),
                 })
                 .unwrap()
-                .request(LineRequestFlags::INPUT, &[0, 0], "left_beam_breaks")
+                .request(
+                    LineRequestFlags::INPUT,
+                    &vec![0; beam_offsets.len()],
+                    "beam_breaks",
+                )
                 .map_err(|_e| DecideError::Component {
                     source: PeckError::GpioFlagReqError {
-                        lines: config.left_offsets.clone(),
-                        flag: "INPUT".to_string(),
-                    }
-                    .into(),
-                })
-                .unwrap();
-            let right_handles: MultiLineHandle = dev_chip
-                .get_lines(&config.right_offsets)
-                .map_err(|_e| DecideError::Component {
-                    source: PeckError::GpioLineReqError {
-                        dev: config.device_chip.clone(),
-                        lines: config.right_offsets.clone(),
-                    }
-                    .into(),
-                })
-                .unwrap()
-                .request(LineRequestFlags::INPUT, &[0, 0], "right_beam_breaks")
-                .map_err(|_e| DecideError::Component {
-                    source: PeckError::GpioFlagReqError {
-                        lines: config.right_offsets.clone(),
+                        lines: beam_offsets.clone(),
                         flag: "INPUT".to_string(),
                     }
                     .into(),
@@ -334,24 +328,14 @@ impl Component for FinchboardKeys {
                     Some(event) => match event.unwrap().event_type() {
                         EventType::RisingEdge => continue,
                         EventType::FallingEdge => {
-                            let left_vals = left_handles
+                            let values = beam_handles
                                 .get_values()
                                 .map_err(|_e: gpio_cdev::Error| DecideError::Component {
                                     source: PeckError::GpioLineGetError.into(),
                                 })
                                 .unwrap();
-                            let right_vals = right_handles
-                                .get_values()
-                                .map_err(|_e: gpio_cdev::Error| DecideError::Component {
-                                    source: PeckError::GpioLineGetError.into(),
-                                })
-                                .unwrap();
-
-                            let state = Self::State {
-                                peck_left: left_vals.iter().any(|&i| i == 1),
-                                peck_center: false,
-                                peck_right: right_vals.iter().any(|&i| i == 1),
-                            };
+                            let (left_vals, right_vals) = values.split_at(n_left);
+                            let state = finchboard_state(left_vals, right_vals);
                             // The interrupt line also falls for the PCF8575's other
                             // inputs, and for the rangefinder if JP2 is bridged (#50).
                             if record_state(&last_state, &state) {
@@ -409,6 +393,16 @@ impl Component for FinchboardKeys {
             task_handle.abort();
             assert!(task_handle.await.unwrap_err().is_cancelled());
         }
+    }
+}
+
+/// The finchboard keys' state from the beam-break lines of each side: a side is
+/// pecked if any of its beams is broken (the beams are redundant).
+fn finchboard_state(left_vals: &[u8], right_vals: &[u8]) -> proto::KeyState {
+    proto::KeyState {
+        peck_left: left_vals.iter().any(|&i| i == 1),
+        peck_center: false,
+        peck_right: right_vals.iter().any(|&i| i == 1),
     }
 }
 
@@ -492,5 +486,21 @@ mod tests {
         let last = Mutex::new(proto::KeyState::default());
         record_state(&last, &keys(false, true, false));
         assert_eq!(*last.lock().unwrap(), keys(false, true, false));
+    }
+
+    #[test]
+    fn finchboard_state_is_any_beam_per_side() {
+        let values = [1, 0, 0, 0];
+        let (left, right) = values.split_at(2);
+        assert_eq!(finchboard_state(left, right), keys(true, false, false));
+        let values = [0, 0, 1, 1];
+        let (left, right) = values.split_at(2);
+        assert_eq!(finchboard_state(left, right), keys(false, false, true));
+        let values = [0, 1, 1, 0];
+        let (left, right) = values.split_at(2);
+        assert_eq!(finchboard_state(left, right), keys(true, false, true));
+        let values = [0, 0, 0, 0];
+        let (left, right) = values.split_at(2);
+        assert_eq!(finchboard_state(left, right), keys(false, false, false));
     }
 }
