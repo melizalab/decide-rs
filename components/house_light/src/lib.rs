@@ -1,20 +1,23 @@
 use async_trait::async_trait;
 use chrono::prelude::*;
-use decide_protocol::{error::DecideError, Component, StateSender};
+use decide_protocol::{
+    error::{ClientError, DecideError},
+    Component, StateSender,
+};
 use serde::Deserialize;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{
-    atomic::{AtomicBool, AtomicU8, Ordering},
+    atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
     Arc,
 };
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
-use tokio::task::JoinHandle;
 use tokio::{
     self,
     time::{sleep, Duration},
 };
+use tokio::{sync::Notify, task::JoinHandle};
 
 pub mod proto {
     include!(concat!(env!("OUT_DIR"), "/_.rs"));
@@ -25,7 +28,10 @@ pub struct HouseLight {
     dyson: Arc<AtomicBool>,  // true if lights governed by sun position at lat/lon
     brightness: Arc<AtomicU8>,
     daytime: Arc<AtomicBool>,
-    interval_sec: u64,
+    /// Seconds between updates, shared with the update task (#39).
+    interval_sec: Arc<AtomicU64>,
+    /// Wakes the update task when the interval changes.
+    interval_changed: Arc<Notify>,
     config: Config,
     state_sender: StateSender,
     task_handle: Option<JoinHandle<()>>,
@@ -78,7 +84,8 @@ impl Component for HouseLight {
             dyson: Arc::new(AtomicBool::new(true)),
             brightness: Arc::new(AtomicU8::new(0)),
             daytime: Arc::new(AtomicBool::new(false)),
-            interval_sec: 300,
+            interval_sec: Arc::new(AtomicU64::new(300)),
+            interval_changed: Arc::new(Notify::new()),
             config,
             state_sender,
             task_handle: None,
@@ -91,6 +98,7 @@ impl Component for HouseLight {
         let brightness = self.brightness.clone();
         let daytime = self.daytime.clone();
         let interval_sec = self.interval_sec.clone();
+        let interval_changed = self.interval_changed.clone();
         let sender = self.state_sender.clone();
         //let period = config.period;
 
@@ -140,7 +148,11 @@ impl Component for HouseLight {
                         &sender,
                     );
                 }
-                sleep(Duration::from_secs(interval_sec)).await;
+                // A new interval takes effect at once, with an update now.
+                tokio::select! {
+                    _ = sleep(Duration::from_secs(interval_sec.load(Ordering::Relaxed))) => {}
+                    _ = interval_changed.notified() => {}
+                }
             }
         }));
         tracing::info!("house light initiated");
@@ -193,7 +205,13 @@ impl Component for HouseLight {
     }
 
     fn set_parameters(&mut self, params: Self::Params) -> decide_protocol::Result<()> {
-        self.interval_sec = params.clock_interval_sec as u64;
+        // 0 would publish in a tight loop.
+        if params.clock_interval_sec < 1 {
+            return Err(ClientError::InvalidParams.into());
+        }
+        self.interval_sec
+            .store(params.clock_interval_sec as u64, Ordering::Relaxed);
+        self.interval_changed.notify_one();
         Ok(())
     }
 
@@ -208,7 +226,7 @@ impl Component for HouseLight {
 
     fn get_parameters(&self) -> Self::Params {
         Self::Params {
-            clock_interval_sec: self.interval_sec as i64,
+            clock_interval_sec: self.interval_sec.load(Ordering::Relaxed) as i64,
         }
     }
 
@@ -230,14 +248,25 @@ impl HouseLight {
             0
         }
     }
+    /// The time of day in hours, with the minutes and seconds as a fraction (#40).
+    fn hour_of_day(time: &impl Timelike) -> f64 {
+        time.hour() as f64 + time.minute() as f64 / 60.0 + time.second() as f64 / 3600.0
+    }
+
+    /// The fake sun's altitude in radians at `hour`: it rises at `dawn`, peaks
+    /// halfway to `dusk` and sets at `dusk`, all in hours of the day. Outside that
+    /// span the altitude is past pi, so its sine, and the brightness, is negative.
+    fn fake_altitude(hour: f64, dawn: f64, dusk: f64) -> f64 {
+        let x: f64 = (hour + 24.0 - dawn) % 24.0;
+        let y: f64 = (dusk + 24.0 - dawn) % 24.0;
+        (x / y) * std::f64::consts::PI
+    }
+
     fn calc_altitude(dyson: bool, dawn: f64, dusk: f64, lat: f64, lon: f64) -> f64 {
         if dyson {
             let now = Local::now();
             tracing::debug!("fake clock specified, time is {:?}", now);
-            let now = (now.hour() + (now.minute() / 60) + (now.second() / 3600)) as f64;
-            let x: f64 = (now + 24.0 - dawn) % 24.0;
-            let y: f64 = (dusk + 24.0 - dawn) % 24.0;
-            (x / y) * std::f64::consts::PI
+            Self::fake_altitude(Self::hour_of_day(&now), dawn, dusk)
         } else {
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -314,4 +343,28 @@ pub enum HouseLightError {
     },
     #[error("could not acquire Unix-Epoch time from system")]
     SysTimeError,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::f64::consts::PI;
+
+    #[test]
+    fn hour_of_day_counts_minutes_and_seconds() {
+        let time = NaiveTime::from_hms_opt(7, 30, 36).unwrap();
+        assert!((HouseLight::hour_of_day(&time) - 7.51).abs() < 1e-9);
+    }
+
+    #[test]
+    fn fake_sun_rises_at_dawn() {
+        let altitude = |h| HouseLight::fake_altitude(h, 7.0, 19.0);
+        assert_eq!(altitude(7.0), 0.0);
+        assert!((altitude(13.0) - PI / 2.0).abs() < 1e-9);
+        assert!((altitude(19.0) - PI).abs() < 1e-9);
+        // half an hour after dawn the light is already on
+        assert!(HouseLight::calc_brightness(altitude(7.5), 255) > 0);
+        // and before dawn it is off
+        assert_eq!(HouseLight::calc_brightness(altitude(6.5), 255), 0);
+    }
 }
