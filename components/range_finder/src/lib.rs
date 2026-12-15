@@ -198,11 +198,7 @@ impl Component for TofSensor {
     }
 
     fn get_state(&self) -> Self::State {
-        let polling = self.polling.load(Ordering::Relaxed) == POLLING_ON;
-        Self::State {
-            polling,
-            blocking: self.blocking.load(Ordering::Relaxed),
-        }
+        reported_state(&self.polling, &self.blocking)
     }
 
     fn get_parameters(&self) -> Self::Params {
@@ -383,11 +379,7 @@ impl Component for Prox4040Sensor {
     }
 
     fn get_state(&self) -> Self::State {
-        let polling = self.polling.load(Ordering::Relaxed) == POLLING_ON;
-        Self::State {
-            polling,
-            blocking: self.blocking.load(Ordering::Relaxed),
-        }
+        reported_state(&self.polling, &self.blocking)
     }
 
     fn get_parameters(&self) -> Self::Params {
@@ -526,6 +518,17 @@ fn initial_polling(config: &Config) -> u32 {
     }
 }
 
+/// The state a rangefinder reports. `blocking` counts only while polling is on: the
+/// task clears it after it stops, but not until its current measurement ends, so
+/// just after a client turns polling off it can still be set (#60).
+fn reported_state(polling: &AtomicU32, blocking: &AtomicBool) -> proto::TofState {
+    let polling = polling.load(Ordering::Relaxed) == POLLING_ON;
+    proto::TofState {
+        polling,
+        blocking: polling && blocking.load(Ordering::Relaxed),
+    }
+}
+
 #[derive(Error, Debug)]
 pub enum TofError {
     #[error("could not access file {path:?}")]
@@ -540,6 +543,16 @@ pub enum TofError {
 mod tests {
     use super::*;
     use std::time::Instant;
+
+    #[test]
+    fn reports_blocking_only_while_polling() {
+        let blocking = AtomicBool::new(true);
+        let state = reported_state(&AtomicU32::new(POLLING_ON), &blocking);
+        assert!(state.polling && state.blocking);
+        // polling turned off, before the task has cleared blocking
+        let state = reported_state(&AtomicU32::new(POLLING_OFF), &blocking);
+        assert!(!state.polling && !state.blocking);
+    }
 
     /// Spawns a stand-in for a sensor task: it waits like the real tasks, "measures"
     /// while polling is on, and records when it exits.
