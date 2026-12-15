@@ -22,6 +22,22 @@ pub async fn launch_decide(
     mut components: ComponentCollection,
     shutdown: CancellationToken,
 ) -> anyhow::Result<()> {
+    // Serve nothing until every component has set up its hardware (#68).
+    let started = tokio::select! {
+        started = components.wait_until_started(crate::STARTUP_TIMEOUT) => started,
+        _ = shutdown.cancelled() => {
+            info!("interrupted while components were starting");
+            Ok(())
+        }
+    };
+    if started.is_err() || shutdown.is_cancelled() {
+        info!("shutting down components");
+        if let Err(error) = components.shutdown().await {
+            // The start error says more, so return that.
+            error!("{:#}", error);
+        }
+        return started;
+    }
     let updates = components
         .take_state_updates()
         .context("the controller's state updates were already taken")?;

@@ -47,6 +47,9 @@ pub mod ssdp;
 
 /// How long each component has to finish shutting down before its worker is aborted.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long each component has to finish `init()` before the controller gives up
+/// starting (#68).
+pub(crate) const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 
 type RequestBundle = ((ComponentRequest, Vec<u8>), oneshot::Sender<proto::Reply>);
 
@@ -55,6 +58,9 @@ type RequestBundle = ((ComponentRequest, Vec<u8>), oneshot::Sender<proto::Reply>
 struct ComponentWorker {
     requests: mpsc::Sender<RequestBundle>,
     task: JoinHandle<()>,
+    /// Resolves once the component's `init()` has returned; dropped unresolved if
+    /// it panics. Taken by `wait_until_started`.
+    started: Option<oneshot::Receiver<()>>,
 }
 
 #[derive(Debug)]
@@ -116,11 +122,13 @@ impl ComponentCollection {
                     ComponentKind::from_name(&item.driver[..], item.config, state_sender)
                         .with_context(|| format!("failed to initialize {:?}", name))?;
                 let name_ = name.clone();
-                // The worker serves requests until its channel closes, then shuts the
-                // component down.
+                let (started_tx, started) = oneshot::channel();
+                // The worker starts the component, serves requests until its channel
+                // closes, then shuts the component down.
                 let task = tokio::spawn(async move {
                     component.init(config).await;
-                    debug!("initializing {:?}", name_);
+                    debug!("{:?} started", name_);
+                    let _ = started_tx.send(());
                     while let Some(((request_type, payload), reply_tx)) = request_rx.recv().await {
                         let reply = execute(&mut component, request_type, payload).await;
                         let _ = reply_tx.send(reply.into());
@@ -131,6 +139,7 @@ impl ComponentCollection {
                 let worker = ComponentWorker {
                     requests: request_tx,
                     task,
+                    started: Some(started),
                 };
                 Ok((name, worker))
             })
@@ -142,6 +151,59 @@ impl ComponentCollection {
             locked: false,
             state_updates: Some(updates_rx),
         })
+    }
+
+    /// Waits until every component's `init()` has returned, so the controller serves
+    /// nothing until its hardware is set up (#68). Returns an error naming each
+    /// component that panicked in `init()`, with the panic, or didn't finish within
+    /// `limit`; the caller then shuts the collection down. A component that panicked
+    /// is taken out of the collection first, so shutting down doesn't report the
+    /// same panic as a failed shutdown.
+    pub async fn wait_until_started(&mut self, limit: Duration) -> anyhow::Result<()> {
+        enum Start {
+            Done,
+            Panicked,
+            Hung,
+        }
+        let waits = self.components.iter_mut().map(|(name, worker)| async move {
+            let outcome = match worker.started.take() {
+                None => Start::Done,
+                Some(started) => match timeout(limit, started).await {
+                    Ok(Ok(())) => Start::Done,
+                    Ok(Err(_)) => Start::Panicked,
+                    Err(_) => Start::Hung,
+                },
+            };
+            (name.clone(), outcome)
+        });
+        let mut failed = Vec::new();
+        for (name, outcome) in future::join_all(waits).await {
+            match outcome {
+                Start::Done => {}
+                Start::Hung => {
+                    failed.push(format!("{:?} did not start within {:?}", name.0, limit))
+                }
+                Start::Panicked => {
+                    let worker = self
+                        .components
+                        .remove(&name)
+                        .expect("a started component is in the collection");
+                    // The worker ends with the panic that dropped its signal.
+                    let reason = match worker.task.await {
+                        Err(e) => e.to_string(),
+                        Ok(()) => "its worker stopped without starting it".to_string(),
+                    };
+                    failed.push(format!("{:?} failed while starting: {}", name.0, reason));
+                }
+            }
+        }
+        anyhow::ensure!(
+            failed.is_empty(),
+            "could not start every component: {}",
+            failed.join("; ")
+        );
+        info!("all components started");
+        Ok(())
     }
 
     /// Takes the queue of state updates that components send, for the publisher.
@@ -233,7 +295,9 @@ impl ComponentCollection {
     /// Components are shut down concurrently. The collection is empty afterward.
     pub async fn shutdown(&mut self) -> anyhow::Result<()> {
         let results = future::join_all(self.components.drain().map(|(name, worker)| async move {
-            let ComponentWorker { requests, mut task } = worker;
+            let ComponentWorker {
+                requests, mut task, ..
+            } = worker;
             drop(requests);
             let Ok(joined) = timeout(SHUTDOWN_TIMEOUT, &mut task).await else {
                 task.abort();
@@ -363,5 +427,85 @@ right:
             times.windows(2).all(|w| w[0] <= w[1]),
             "times went backwards"
         );
+    }
+
+    /// A worker that stands in for a component whose `init()` takes `delay`, then
+    /// either returns or panics.
+    fn fake_worker(delay: Duration, panics: bool) -> ComponentWorker {
+        let (requests, _) = mpsc::channel(1);
+        let (started_tx, started) = oneshot::channel();
+        let task = tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            if panics {
+                panic!("could not open the hardware");
+            }
+            let _ = started_tx.send(());
+        });
+        ComponentWorker {
+            requests,
+            task,
+            started: Some(started),
+        }
+    }
+
+    fn collection(workers: Vec<(&str, ComponentWorker)>) -> ComponentCollection {
+        ComponentCollection {
+            components: workers
+                .into_iter()
+                .map(|(name, worker)| (ComponentName::from(name), worker))
+                .collect(),
+            locked: false,
+            config_id: String::new(),
+            state_updates: None,
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn real_components_start() {
+        let mut components =
+            ComponentCollection::from_reader(CONFIG.as_bytes()).expect("load test config");
+        components
+            .wait_until_started(Duration::from_secs(5))
+            .await
+            .expect("every component starts");
+        components.shutdown().await.expect("clean shutdown");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn waits_for_a_slow_init() {
+        let mut components = collection(vec![
+            ("fast", fake_worker(Duration::ZERO, false)),
+            ("slow", fake_worker(Duration::from_millis(100), false)),
+        ]);
+        components
+            .wait_until_started(Duration::from_secs(5))
+            .await
+            .expect("both start");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn names_components_that_fail_to_start() {
+        let mut components = collection(vec![
+            ("fine", fake_worker(Duration::ZERO, false)),
+            ("broken", fake_worker(Duration::ZERO, true)),
+            ("stuck", fake_worker(Duration::from_millis(500), false)),
+        ]);
+        let error = components
+            .wait_until_started(Duration::from_millis(100))
+            .await
+            .expect_err("startup fails")
+            .to_string();
+        assert!(
+            error.contains("\"broken\" failed while starting"),
+            "{}",
+            error
+        );
+        assert!(error.contains("\"stuck\" did not start"), "{}", error);
+        assert!(!error.contains("fine"), "{}", error);
+        // with the panic, and taken out so shutdown doesn't report it again
+        assert!(error.contains("could not open the hardware"), "{}", error);
+        assert!(!components
+            .components
+            .contains_key(&ComponentName::from("broken")));
     }
 }

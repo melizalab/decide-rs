@@ -87,42 +87,43 @@ impl Component for TofSensor {
         let obj_polling = Arc::clone(&self.polling);
         let obj_blocking = Arc::clone(&self.blocking);
 
-        let trip_handle = tokio::spawn(async move {
-            let dev = i2c::LinuxI2c::new(
-                LinuxI2CBus::new(config.i2c_bus.clone())
-                    .map_err(|_e| DecideError::Component {
-                        source: TofError::InvalidFs {
-                            path: config.i2c_bus.clone(),
-                        }
-                        .into(),
-                    })
-                    .unwrap(),
-            );
-            let mut sensor = Vl53l4cd::new(dev, delay::LinuxDelay, vl53l4cd::wait::Poll);
-            let range = obj_range
-                .iter()
-                .map(|r| r.load(Ordering::Relaxed))
-                .collect::<Vec<u16>>();
-            let timing = vec![config.budget.clamp(10, 200), config.interval];
-
-            retry!("vl53l4cd init", async { sensor.init().await })
+        // Open and set up the sensor before spawning the task, so a failure stops startup (#68).
+        let dev = i2c::LinuxI2c::new(
+            LinuxI2CBus::new(config.i2c_bus.clone())
                 .map_err(|_e| DecideError::Component {
-                    source: TofError::I2CError {
-                        tag: "init".to_string(),
+                    source: TofError::InvalidFs {
+                        path: config.i2c_bus.clone(),
                     }
                     .into(),
                 })
-                .unwrap();
-            retry!("vl53l4cd set_range_timing", async {
-                sensor.set_range_timing(timing[0], timing[1]).await
-            })
+                .unwrap(),
+        );
+        let mut sensor = Vl53l4cd::new(dev, delay::LinuxDelay, vl53l4cd::wait::Poll);
+        let range = obj_range
+            .iter()
+            .map(|r| r.load(Ordering::Relaxed))
+            .collect::<Vec<u16>>();
+        let timing = vec![config.budget.clamp(10, 200), config.interval];
+
+        retry!("vl53l4cd init", async { sensor.init().await })
             .map_err(|_e| DecideError::Component {
                 source: TofError::I2CError {
-                    tag: "set_range_timing".to_string(),
+                    tag: "init".to_string(),
                 }
                 .into(),
             })
             .unwrap();
+        retry!("vl53l4cd set_range_timing", async {
+            sensor.set_range_timing(timing[0], timing[1]).await
+        })
+        .map_err(|_e| DecideError::Component {
+            source: TofError::I2CError {
+                tag: "set_range_timing".to_string(),
+            }
+            .into(),
+        })
+        .unwrap();
+        let trip_handle = tokio::spawn(async move {
             let mut rolling_range = NoSumSMA::<_, u16, 5>::new();
             let mut mean_range: u16;
             let mut errors = ErrorCount::default();
@@ -245,35 +246,25 @@ impl Component for Prox4040Sensor {
         let obj_polling = Arc::clone(&self.polling);
         let obj_blocking = Arc::clone(&self.blocking);
 
-        let trip_handle = tokio::spawn(async move {
-            let dev = i2c::LinuxI2c::new(
-                LinuxI2CBus::new(config.i2c_bus.clone())
-                    .map_err(|_e| DecideError::Component {
-                        source: TofError::InvalidFs {
-                            path: config.i2c_bus.clone(),
-                        }
-                        .into(),
-                    })
-                    .unwrap(),
-            );
-            let mut sensor = Vcnl4040::new(dev);
-
-            let range = obj_range
-                .iter()
-                .map(|r| r.load(Ordering::Relaxed))
-                .collect::<Vec<u16>>();
-
-            retry!("vcnl4040 init", async { sensor.init(false).await })
+        // Open and set up the sensor before spawning the task, so a failure stops startup (#68).
+        let dev = i2c::LinuxI2c::new(
+            LinuxI2CBus::new(config.i2c_bus.clone())
                 .map_err(|_e| DecideError::Component {
-                    source: TofError::I2CError {
-                        tag: "init".to_string(),
+                    source: TofError::InvalidFs {
+                        path: config.i2c_bus.clone(),
                     }
                     .into(),
                 })
-                .unwrap();
-            retry!("vcnl4040 enable_proximity", async {
-                sensor.enable_proximity(true).await
-            })
+                .unwrap(),
+        );
+        let mut sensor = Vcnl4040::new(dev);
+
+        let range = obj_range
+            .iter()
+            .map(|r| r.load(Ordering::Relaxed))
+            .collect::<Vec<u16>>();
+
+        retry!("vcnl4040 init", async { sensor.init(false).await })
             .map_err(|_e| DecideError::Component {
                 source: TofError::I2CError {
                     tag: "init".to_string(),
@@ -281,44 +272,55 @@ impl Component for Prox4040Sensor {
                 .into(),
             })
             .unwrap();
+        retry!("vcnl4040 enable_proximity", async {
+            sensor.enable_proximity(true).await
+        })
+        .map_err(|_e| DecideError::Component {
+            source: TofError::I2CError {
+                tag: "init".to_string(),
+            }
+            .into(),
+        })
+        .unwrap();
 
-            retry!("vcnl4040 set_proximity_led_current", async {
-                sensor
-                    .set_proximity_led_current(LedCurrent::Current100mA)
-                    .await
-            })
-            .map_err(|_e| DecideError::Component {
-                source: TofError::I2CError {
-                    tag: "set current".to_string(),
-                }
-                .into(),
-            })
-            .unwrap();
-            retry!("vcnl4040 set_proximity_led_duty_cycle", async {
-                sensor
-                    .set_proximity_led_duty_cycle(LedDutyCycle::Duty1_160)
-                    .await
-            })
-            .map_err(|_e| DecideError::Component {
-                source: TofError::I2CError {
-                    tag: "set duty cycle".to_string(),
-                }
-                .into(),
-            })
-            .unwrap();
-            retry!("vcnl4040 set_proximity_integration_time", async {
-                sensor
-                    .set_proximity_integration_time(ProximityIntegrationTime::Time2T)
-                    .await
-            })
-            .map_err(|_e| DecideError::Component {
-                source: TofError::I2CError {
-                    tag: "set integration time".to_string(),
-                }
-                .into(),
-            })
-            .unwrap();
+        retry!("vcnl4040 set_proximity_led_current", async {
+            sensor
+                .set_proximity_led_current(LedCurrent::Current100mA)
+                .await
+        })
+        .map_err(|_e| DecideError::Component {
+            source: TofError::I2CError {
+                tag: "set current".to_string(),
+            }
+            .into(),
+        })
+        .unwrap();
+        retry!("vcnl4040 set_proximity_led_duty_cycle", async {
+            sensor
+                .set_proximity_led_duty_cycle(LedDutyCycle::Duty1_160)
+                .await
+        })
+        .map_err(|_e| DecideError::Component {
+            source: TofError::I2CError {
+                tag: "set duty cycle".to_string(),
+            }
+            .into(),
+        })
+        .unwrap();
+        retry!("vcnl4040 set_proximity_integration_time", async {
+            sensor
+                .set_proximity_integration_time(ProximityIntegrationTime::Time2T)
+                .await
+        })
+        .map_err(|_e| DecideError::Component {
+            source: TofError::I2CError {
+                tag: "set integration time".to_string(),
+            }
+            .into(),
+        })
+        .unwrap();
 
+        let trip_handle = tokio::spawn(async move {
             let mut rolling_range = NoSumSMA::<_, u16, 5>::new();
             let mut mean_range: u16;
             let mut errors = ErrorCount::default();

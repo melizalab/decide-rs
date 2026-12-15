@@ -35,7 +35,6 @@ impl Component for StepperMotor {
     const PARAMS_TYPE_URL: &'static str = "type.googleapis.com/SmParams";
 
     fn new(_config: Self::Config, state_sender: StateSender) -> Self {
-        use std::fs;
         use std::path::Path;
 
         // This is a mess
@@ -44,15 +43,29 @@ impl Component for StepperMotor {
         } else {
             "pwmchip0"
         };
+        StepperMotor {
+            running: Arc::new(AtomicBool::new(false)),
+            direction: Arc::new(AtomicBool::new(true)),
+            timeout_ms: Arc::new(AtomicU64::new(4000)),
+            state_sender,
+            pwm_chip: chip_address,
+            req_sender: None,
+            shutdown: None,
+        }
+    }
+
+    async fn init(&mut self, config: Self::Config) {
+        // Export and enable the PWM channels here rather than in new(), so a failure
+        // stops startup cleanly (#68).
         for pwm_address in Self::PWM_CHANNELS {
-            if !Path::new(&format!(
+            if !std::path::Path::new(&format!(
                 "/sys/class/pwm/{}/pwm{}",
-                chip_address, pwm_address
+                self.pwm_chip, pwm_address
             ))
             .exists()
             {
-                let export_loc = format!("/sys/class/pwm/{}/export", chip_address);
-                fs::write(export_loc.clone(), pwm_address)
+                let export_loc = format!("/sys/class/pwm/{}/export", self.pwm_chip);
+                std::fs::write(export_loc.clone(), pwm_address)
                     .map_err(|e| DecideError::Component {
                         source: StepperMotorError::WriteError {
                             path: export_loc,
@@ -67,10 +80,10 @@ impl Component for StepperMotor {
             for pair in configs.chunks(2) {
                 let write_loc = format!(
                     "/sys/class/pwm/{}/pwm{}/{}",
-                    chip_address, pwm_address, pair[0]
+                    self.pwm_chip, pwm_address, pair[0]
                 );
                 wait_until_writable(&write_loc, Self::EXPORT_TIMEOUT)
-                    .and_then(|()| fs::write(&write_loc, pair[1]))
+                    .and_then(|()| std::fs::write(&write_loc, pair[1]))
                     .map_err(|e| DecideError::Component {
                         source: StepperMotorError::WriteError {
                             path: write_loc,
@@ -82,19 +95,6 @@ impl Component for StepperMotor {
                     .unwrap()
             }
         }
-
-        StepperMotor {
-            running: Arc::new(AtomicBool::new(false)),
-            direction: Arc::new(AtomicBool::new(true)),
-            timeout_ms: Arc::new(AtomicU64::new(4000)),
-            state_sender,
-            pwm_chip: chip_address,
-            req_sender: None,
-            shutdown: None,
-        }
-    }
-
-    async fn init(&mut self, config: Self::Config) {
         let (req_snd, mut req_rcv) = mpsc::channel(20);
         self.req_sender = Some(req_snd);
         let mut chip1 = Chip::new(config.chip1.clone())

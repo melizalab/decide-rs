@@ -81,6 +81,10 @@ impl Component for AlsaPlayback {
         // Named so it can be told apart in logs, top -H and kernel oopses; an unnamed
         // thread would inherit the tokio worker's name.
         let builder = thread::Builder::new().name("sound-alsa".into());
+        // The thread has to own the sound card, so it opens and sets it up itself and
+        // reports back once it's ready; a failure there stops startup (#68).
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
+        let device = config.audio_device.clone();
         let spawned = builder.spawn(move || {
             let audio_dev = PCM::new(&config.audio_device.clone(), Direction::Playback, false)
                 .map_err(|_e| DecideError::Component {
@@ -149,6 +153,7 @@ impl Component for AlsaPlayback {
             // 1000 interrupts a second on the boxes. Idle it until the first stimulus,
             // which prepares the stream again.
             tasklets::run_dry(&audio_dev, &mut io, config.channels);
+            let _ = ready_tx.send(());
 
             // shutdown() sets `stopping` and wakes both waits. A wait can also return
             // spuriously, so each one rechecks its condition.
@@ -254,12 +259,14 @@ impl Component for AlsaPlayback {
             tracing::debug!("sound-alsa playback thread stopped, device closed");
         });
         match spawned {
-            Ok(handle) => {
-                self.playback_thread = Some(handle);
-                tracing::info!("sound-alsa initiated.");
-            }
-            Err(e) => tracing::error!("sound-alsa could not start its playback thread: {e}"),
+            Ok(handle) => self.playback_thread = Some(handle),
+            Err(e) => panic!("sound-alsa could not start its playback thread: {e}"),
         }
+        // The sender is dropped without a send if the thread panics while setting up.
+        if ready_rx.await.is_err() {
+            panic!("sound-alsa could not set up {:?}", device);
+        }
+        tracing::info!("sound-alsa initiated.");
     }
 
     fn change_state(&mut self, state: Self::State) -> decide_protocol::Result<()> {

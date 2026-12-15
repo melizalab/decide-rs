@@ -46,10 +46,24 @@ impl Component for HouseLight {
     const PARAMS_TYPE_URL: &'static str = "type.googleapis.com/HlParams";
 
     fn new(config: Self::Config, state_sender: StateSender) -> Self {
-        use std::path::Path;
+        HouseLight {
+            manual: Arc::new(AtomicBool::new(false)),
+            dyson: Arc::new(AtomicBool::new(true)),
+            brightness: Arc::new(AtomicU8::new(0)),
+            daytime: Arc::new(AtomicBool::new(false)),
+            interval_sec: Arc::new(AtomicU64::new(300)),
+            interval_changed: Arc::new(Notify::new()),
+            config,
+            state_sender,
+            task_handle: None,
+        }
+    }
 
+    async fn init(&mut self, config: Self::Config) {
+        // Export and enable the PWM channel here rather than in new(), so a failure
+        // stops startup cleanly (#68).
         let pwm_address: String = String::from("/sys/class/pwm/pwmchip2/pwm1/");
-        if !Path::new(&pwm_address).exists() {
+        if !std::path::Path::new(&pwm_address).exists() {
             let export_loc = String::from("/sys/class/pwm/pwmchip2/export");
             fs::write(export_loc.clone(), "1")
                 .map_err(|e| DecideError::Component {
@@ -78,21 +92,6 @@ impl Component for HouseLight {
                 })
                 .unwrap()
         }
-
-        HouseLight {
-            manual: Arc::new(AtomicBool::new(false)),
-            dyson: Arc::new(AtomicBool::new(true)),
-            brightness: Arc::new(AtomicU8::new(0)),
-            daytime: Arc::new(AtomicBool::new(false)),
-            interval_sec: Arc::new(AtomicU64::new(300)),
-            interval_changed: Arc::new(Notify::new()),
-            config,
-            state_sender,
-            task_handle: None,
-        }
-    }
-
-    async fn init(&mut self, config: Self::Config) {
         let manual = self.manual.clone();
         let fake_sun = self.dyson.clone();
         let brightness = self.brightness.clone();
