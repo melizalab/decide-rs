@@ -63,13 +63,13 @@ pub struct Prox4040Sensor {
 impl Component for TofSensor {
     type State = proto::TofState;
     type Params = proto::TofParams;
-    type Config = Config;
+    type Config = TofConfig;
     const STATE_TYPE_URL: &'static str = "type.googleapis.com/TofState";
     const PARAMS_TYPE_URL: &'static str = "type.googleapis.com/TofParams";
 
     fn new(config: Self::Config, state_sender: StateSender) -> Self {
         TofSensor {
-            polling: Arc::new(AtomicU32::new(initial_polling(&config))),
+            polling: Arc::new(AtomicU32::new(initial_polling(config.polling))),
             blocking: Arc::new(AtomicBool::new(false)),
             range: Arc::new([
                 AtomicU16::new(config.min_range),
@@ -216,13 +216,18 @@ impl Component for TofSensor {
 impl Component for Prox4040Sensor {
     type State = proto::TofState;
     type Params = proto::TofParams;
-    type Config = Config;
+    type Config = Prox4040Config;
     const STATE_TYPE_URL: &'static str = "type.googleapis.com/TofState";
     const PARAMS_TYPE_URL: &'static str = "type.googleapis.com/TofParams";
 
     fn new(config: Self::Config, state_sender: StateSender) -> Self {
+        if config.budget.is_some() || config.interval.is_some() {
+            tracing::warn!(
+                "budget and interval set the VL53L4CD's timing; the VCNL4040 ignores them"
+            );
+        }
         Prox4040Sensor {
-            polling: Arc::new(AtomicU32::new(initial_polling(&config))),
+            polling: Arc::new(AtomicU32::new(initial_polling(config.polling))),
             blocking: Arc::new(AtomicBool::new(false)),
             range: Arc::new([
                 AtomicU16::new(config.min_range),
@@ -491,10 +496,13 @@ pub mod proto {
     include!(concat!(env!("OUT_DIR"), "/_.rs"));
 }
 
+/// Configuration for the VL53L4CD (`TofSensor`).
 #[derive(Deserialize)]
-pub struct Config {
+pub struct TofConfig {
     i2c_bus: String, // "/dev/i2c-2"
+    /// The ranging timing budget in ms, clamped to 10-200.
     budget: u32,
+    /// The inter-measurement period in ms; 0 ranges continuously.
     interval: u32,
     min_range: u16,
     max_range: u16,
@@ -505,13 +513,28 @@ pub struct Config {
     polling: bool,
 }
 
+/// Configuration for the VCNL4040 (`Prox4040Sensor`).
+#[derive(Deserialize)]
+pub struct Prox4040Config {
+    i2c_bus: String,
+    min_range: u16,
+    max_range: u16,
+    /// As for `TofConfig`.
+    #[serde(default = "polling_default")]
+    polling: bool,
+    /// Accepted but unused: before #47 the VCNL4040 shared the VL53L4CD's
+    /// configuration, which required these, so existing configurations have them.
+    budget: Option<u32>,
+    interval: Option<u32>,
+}
+
 fn polling_default() -> bool {
     true
 }
 
 /// The value `polling` starts at, from the configuration.
-fn initial_polling(config: &Config) -> u32 {
-    if config.polling {
+fn initial_polling(polling: bool) -> u32 {
+    if polling {
         POLLING_ON
     } else {
         POLLING_OFF
@@ -684,7 +707,7 @@ mod tests {
         assert!(blocking.load(Ordering::Acquire));
     }
 
-    fn config(yaml: &str) -> Config {
+    fn config<T: serde::de::DeserializeOwned>(yaml: &str) -> T {
         serde_yaml::from_str(yaml).unwrap()
     }
 
@@ -699,14 +722,42 @@ max_range: 180
     // Existing configurations keep polling from startup (#52).
     #[test]
     fn polling_starts_on_by_default() {
-        assert_eq!(initial_polling(&config(VL53L4CD_CONFIG)), POLLING_ON);
+        let tof: TofConfig = config(VL53L4CD_CONFIG);
+        assert_eq!(initial_polling(tof.polling), POLLING_ON);
     }
 
     #[test]
     fn polling_can_start_off() {
-        let off = config(&format!("{VL53L4CD_CONFIG}polling: false\n"));
-        assert_eq!(initial_polling(&off), POLLING_OFF);
-        let on = config(&format!("{VL53L4CD_CONFIG}polling: true\n"));
-        assert_eq!(initial_polling(&on), POLLING_ON);
+        let off: TofConfig = config(&format!("{VL53L4CD_CONFIG}polling: false\n"));
+        assert_eq!(initial_polling(off.polling), POLLING_OFF);
+        let on: TofConfig = config(&format!("{VL53L4CD_CONFIG}polling: true\n"));
+        assert_eq!(initial_polling(on.polling), POLLING_ON);
+    }
+
+    // py_crust's sample entry for the VCNL4040 (#47).
+    const VCNL4040_CONFIG: &str = "
+i2c_bus: /dev/i2c-1
+min_range: 20
+max_range: 180
+";
+
+    #[test]
+    fn vcnl4040_needs_no_timing() {
+        let prox: Prox4040Config = config(VCNL4040_CONFIG);
+        assert_eq!(initial_polling(prox.polling), POLLING_ON);
+        assert!(prox.budget.is_none() && prox.interval.is_none());
+    }
+
+    // Configurations written before #47 have the VL53L4CD's timing.
+    #[test]
+    fn vcnl4040_accepts_old_configs() {
+        let prox: Prox4040Config = config(VL53L4CD_CONFIG);
+        assert_eq!(prox.budget, Some(50));
+    }
+
+    #[test]
+    fn vl53l4cd_still_needs_timing() {
+        let result: Result<TofConfig, _> = serde_yaml::from_str(VCNL4040_CONFIG);
+        assert!(result.is_err());
     }
 }
