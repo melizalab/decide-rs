@@ -148,6 +148,21 @@ macro_rules! impl_components {
                     }
                 }
 
+                /// Checks that `config` is a valid configuration for `driver_name`,
+                /// with the same parsing as `from_name` but without creating the
+                /// component, so no hardware is touched.
+                pub fn check_config(driver_name: &str, config: Value) -> anyhow::Result<()> {
+                    match driver_name {
+                        $(
+                            stringify!($component) => {
+                                types::$component::deserialize_config(config)?;
+                                Ok(())
+                            }
+                        )*
+                        _ => Err(ControllerError::UnknownDriver(driver_name.into()).into()),
+                    }
+                }
+
                 pub fn from_name<S: AsRef<str>>(driver_name: S, config: Value, sender: StateSender) -> anyhow::Result<Self> {
                     let driver_name = driver_name.as_ref();
                     match driver_name {

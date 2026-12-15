@@ -15,6 +15,8 @@ The source for the controller is organized into several modular crates so that i
 Since this workspace only contains a single binary crate, `decide-core`, you can use `cargo build` and `cargo run` as normal. If you want to set feature flags (e.g. `dummy-mode`, see [decide-core/src/lib.rs] for details), you can pass them from the command line, like
 `cargo run --features dummy-mode`.
 
+The controller reads its components from `~/.config/decide/components.yml` and refuses to start if any component's configuration is invalid or its hardware can't be set up. To check a components file without starting the controller or touching any hardware, run `decide-core --check-config <file>`. It reports each component with an unknown driver or an invalid configuration, and exits with status 0 if the file is valid and 1 if not.
+
 Stop the controller with Ctrl-C or SIGTERM (e.g., `systemctl stop`). It stops accepting requests, shuts down each component, and exits. A second signal exits immediately without waiting for components.
 
 To advertise the controller on the local network, start it with `--ssdp`. It then announces itself with SSDP every 30 seconds and answers discovery requests, so monitors such as `birbsitter` can track it. It uses the first non-loopback interface; choose another with `--ssdp-interface <name>`. When the controller stops cleanly, it sends `ssdp:byebye`. When it fails, it sends nothing, so its advertisement expires and monitors can report the failure.

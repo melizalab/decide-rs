@@ -27,7 +27,7 @@ use serde::Deserialize;
 use serde_value::Value;
 use sha3::{digest::Update, Digest, Sha3_256};
 use std::convert::TryFrom;
-use std::{collections::HashMap, time::Duration};
+use std::{collections::HashMap, path::PathBuf, time::Duration};
 use std::{fs::File, io::Read};
 use tmq::Multipart;
 use tokio::{
@@ -73,6 +73,42 @@ pub struct ComponentCollection {
     state_updates: Option<mpsc::UnboundedReceiver<StateUpdate>>,
 }
 
+/// Where decide-core reads its components from: `components.yml` in the
+/// user's config directory (`~/.config/decide/` on Linux).
+pub fn config_path() -> anyhow::Result<PathBuf> {
+    Ok(ProjectDirs::from("org", "meliza", "decide")
+        .ok_or(ControllerError::NoConfigDir)?
+        .config_dir()
+        .join("components.yml"))
+}
+
+/// Checks a components configuration without creating any component, so no
+/// hardware is touched: the file must parse, and each component must name a known
+/// driver and give it a configuration that driver accepts, by the same parsing the
+/// controller uses at startup. Returns one problem per component that fails, sorted
+/// by name, or an error if the file can't be read or isn't a components file at all.
+pub fn check_config<T: Read>(mut config_reader: T) -> anyhow::Result<Vec<String>> {
+    let mut file_buf: Vec<u8> = Vec::new();
+    config_reader
+        .read_to_end(&mut file_buf)
+        .map_err(|e| ControllerError::ConfigReadError {
+            path: None,
+            source: e,
+        })?;
+    let components_config: ComponentsConfig =
+        serde_yaml::from_slice(&file_buf[..]).map_err(ControllerError::from)?;
+    let mut components: Vec<_> = components_config.0.into_iter().collect();
+    components.sort_by(|a, b| a.0 .0.cmp(&b.0 .0));
+    Ok(components
+        .into_iter()
+        .filter_map(|(name, ComponentsConfigItem { driver, config })| {
+            ComponentKind::check_config(&driver, config)
+                .err()
+                .map(|e| format!("{:?} ({}): {:#}", name.0, driver, e))
+        })
+        .collect())
+}
+
 #[derive(Deserialize, Debug)]
 struct ComponentsConfig(HashMap<ComponentName, ComponentsConfigItem>);
 
@@ -85,10 +121,7 @@ struct ComponentsConfigItem {
 impl ComponentCollection {
     #[instrument]
     pub fn new() -> anyhow::Result<Self> {
-        let config_file = ProjectDirs::from("org", "meliza", "decide")
-            .ok_or(ControllerError::NoConfigDir)?
-            .config_dir()
-            .join("components.yml");
+        let config_file = config_path()?;
         let reader = File::open(&config_file).map_err(|e| ControllerError::ConfigReadError {
             path: Some(config_file),
             source: e,
@@ -427,6 +460,41 @@ right:
             times.windows(2).all(|w| w[0] <= w[1]),
             "times went backwards"
         );
+    }
+
+    #[test]
+    fn checks_a_valid_config() {
+        assert_eq!(
+            check_config(CONFIG.as_bytes()).unwrap(),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn checks_report_each_bad_component() {
+        let config = "
+fine:
+  driver: Lights
+  config:
+    pin: 4
+typo:
+  driver: Light
+  config:
+    pin: 4
+missing:
+  driver: Lights
+  config: {}
+";
+        let problems = check_config(config.as_bytes()).unwrap();
+        assert_eq!(problems.len(), 2, "{:?}", problems);
+        assert!(problems[0].starts_with("\"missing\" (Lights): could not deserialize config"));
+        assert!(problems[0].contains("pin"), "{:?}", problems);
+        assert!(problems[1].starts_with("\"typo\" (Light): unrecognized component driver"));
+    }
+
+    #[test]
+    fn checks_reject_a_file_that_is_not_a_components_file() {
+        assert!(check_config("just: a string".as_bytes()).is_err());
     }
 
     /// A worker that stands in for a component whose `init()` takes `delay`, then
