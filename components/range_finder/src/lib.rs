@@ -69,7 +69,7 @@ impl Component for TofSensor {
 
     fn new(config: Self::Config, state_sender: StateSender) -> Self {
         TofSensor {
-            polling: Arc::new(AtomicU32::new(POLLING_ON)),
+            polling: Arc::new(AtomicU32::new(initial_polling(&config))),
             blocking: Arc::new(AtomicBool::new(false)),
             range: Arc::new([
                 AtomicU16::new(config.min_range),
@@ -226,7 +226,7 @@ impl Component for Prox4040Sensor {
 
     fn new(config: Self::Config, state_sender: StateSender) -> Self {
         Prox4040Sensor {
-            polling: Arc::new(AtomicU32::new(POLLING_ON)),
+            polling: Arc::new(AtomicU32::new(initial_polling(&config))),
             blocking: Arc::new(AtomicBool::new(false)),
             range: Arc::new([
                 AtomicU16::new(config.min_range),
@@ -506,6 +506,24 @@ pub struct Config {
     interval: u32,
     min_range: u16,
     max_range: u16,
+    /// Whether the sensor starts polling when the controller starts (#52). Clients
+    /// turn polling on and off with a state change. Defaults to true, which
+    /// py_crust's rangefinder experiments rely on.
+    #[serde(default = "polling_default")]
+    polling: bool,
+}
+
+fn polling_default() -> bool {
+    true
+}
+
+/// The value `polling` starts at, from the configuration.
+fn initial_polling(config: &Config) -> u32 {
+    if config.polling {
+        POLLING_ON
+    } else {
+        POLLING_OFF
+    }
 }
 
 #[derive(Error, Debug)]
@@ -651,5 +669,31 @@ mod tests {
         assert_eq!(update_blocking(&blocking, 20, &range), None);
         assert_eq!(update_blocking(&blocking, 180, &range), None);
         assert!(blocking.load(Ordering::Acquire));
+    }
+
+    fn config(yaml: &str) -> Config {
+        serde_yaml::from_str(yaml).unwrap()
+    }
+
+    const VL53L4CD_CONFIG: &str = "
+i2c_bus: /dev/i2c-1
+budget: 50
+interval: 0
+min_range: 20
+max_range: 180
+";
+
+    // Existing configurations keep polling from startup (#52).
+    #[test]
+    fn polling_starts_on_by_default() {
+        assert_eq!(initial_polling(&config(VL53L4CD_CONFIG)), POLLING_ON);
+    }
+
+    #[test]
+    fn polling_can_start_off() {
+        let off = config(&format!("{VL53L4CD_CONFIG}polling: false\n"));
+        assert_eq!(initial_polling(&off), POLLING_OFF);
+        let on = config(&format!("{VL53L4CD_CONFIG}polling: true\n"));
+        assert_eq!(initial_polling(&on), POLLING_ON);
     }
 }
