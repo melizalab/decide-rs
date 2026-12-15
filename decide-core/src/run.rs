@@ -137,7 +137,12 @@ async fn serve_requests(
         let Some(request) = request else {
             return Ok(());
         };
-        let reply = components.dispatch(request?).await;
+        // A component that hangs in init() or in a request would otherwise keep
+        // the controller from shutting down. The client gets no reply.
+        let reply = tokio::select! {
+            _ = stop.cancelled() => return Ok(()),
+            reply = components.dispatch(request?) => reply,
+        };
         router_sock.send(reply).await?;
     }
 }
