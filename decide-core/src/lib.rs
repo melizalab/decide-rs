@@ -155,25 +155,48 @@ impl ComponentCollection {
 
     /// Waits until every component's `init()` has returned, so the controller serves
     /// nothing until its hardware is set up (#68). Returns an error naming each
-    /// component that panicked in `init()` or didn't finish within `limit`; the
-    /// caller then shuts the collection down.
+    /// component that panicked in `init()`, with the panic, or didn't finish within
+    /// `limit`; the caller then shuts the collection down. A component that panicked
+    /// is taken out of the collection first, so shutting down doesn't report the
+    /// same panic as a failed shutdown.
     pub async fn wait_until_started(&mut self, limit: Duration) -> anyhow::Result<()> {
+        enum Start {
+            Done,
+            Panicked,
+            Hung,
+        }
         let waits = self.components.iter_mut().map(|(name, worker)| async move {
-            let Some(started) = worker.started.take() else {
-                return Ok(());
+            let outcome = match worker.started.take() {
+                None => Start::Done,
+                Some(started) => match timeout(limit, started).await {
+                    Ok(Ok(())) => Start::Done,
+                    Ok(Err(_)) => Start::Panicked,
+                    Err(_) => Start::Hung,
+                },
             };
-            match timeout(limit, started).await {
-                Ok(Ok(())) => Ok(()),
-                // The panic itself is logged when the worker is shut down.
-                Ok(Err(_)) => Err(format!("{:?} failed while starting", name.0)),
-                Err(_) => Err(format!("{:?} did not start within {:?}", name.0, limit)),
-            }
+            (name.clone(), outcome)
         });
-        let failed: Vec<String> = future::join_all(waits)
-            .await
-            .into_iter()
-            .filter_map(|r| r.err())
-            .collect();
+        let mut failed = Vec::new();
+        for (name, outcome) in future::join_all(waits).await {
+            match outcome {
+                Start::Done => {}
+                Start::Hung => {
+                    failed.push(format!("{:?} did not start within {:?}", name.0, limit))
+                }
+                Start::Panicked => {
+                    let worker = self
+                        .components
+                        .remove(&name)
+                        .expect("a started component is in the collection");
+                    // The worker ends with the panic that dropped its signal.
+                    let reason = match worker.task.await {
+                        Err(e) => e.to_string(),
+                        Ok(()) => "its worker stopped without starting it".to_string(),
+                    };
+                    failed.push(format!("{:?} failed while starting: {}", name.0, reason));
+                }
+            }
+        }
         anyhow::ensure!(
             failed.is_empty(),
             "could not start every component: {}",
@@ -479,5 +502,10 @@ right:
         );
         assert!(error.contains("\"stuck\" did not start"), "{}", error);
         assert!(!error.contains("fine"), "{}", error);
+        // with the panic, and taken out so shutdown doesn't report it again
+        assert!(error.contains("could not open the hardware"), "{}", error);
+        assert!(!components
+            .components
+            .contains_key(&ComponentName::from("broken")));
     }
 }
