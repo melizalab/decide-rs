@@ -290,96 +290,98 @@ impl Component for FinchboardKeys {
                     .into(),
                 })
                 .unwrap();
-            let left_handles: MultiLineHandle = dev_chip
-                .get_lines(&config.left_offsets)
+            // All the beam lines in one request, left then right, so that each
+            // interrupt reads the PCF8575 once and samples both sides together (#55).
+            let beam_offsets: Vec<u32> = config
+                .left_offsets
+                .iter()
+                .chain(&config.right_offsets)
+                .copied()
+                .collect();
+            let n_left = config.left_offsets.len();
+            let beam_handles: MultiLineHandle = dev_chip
+                .get_lines(&beam_offsets)
                 .map_err(|_e| DecideError::Component {
                     source: PeckError::GpioLineReqError {
                         dev: config.device_chip.clone(),
-                        lines: config.left_offsets.clone(),
+                        lines: beam_offsets.clone(),
                     }
                     .into(),
                 })
                 .unwrap()
-                .request(LineRequestFlags::INPUT, &[0, 0], "left_beam_breaks")
+                .request(
+                    LineRequestFlags::INPUT,
+                    &vec![0; beam_offsets.len()],
+                    "beam_breaks",
+                )
                 .map_err(|_e| DecideError::Component {
                     source: PeckError::GpioFlagReqError {
-                        lines: config.left_offsets.clone(),
+                        lines: beam_offsets.clone(),
                         flag: "INPUT".to_string(),
                     }
                     .into(),
                 })
                 .unwrap();
-            let right_handles: MultiLineHandle = dev_chip
-                .get_lines(&config.right_offsets)
-                .map_err(|_e| DecideError::Component {
-                    source: PeckError::GpioLineReqError {
-                        dev: config.device_chip.clone(),
-                        lines: config.right_offsets.clone(),
-                    }
-                    .into(),
-                })
-                .unwrap()
-                .request(LineRequestFlags::INPUT, &[0, 0], "right_beam_breaks")
-                .map_err(|_e| DecideError::Component {
-                    source: PeckError::GpioFlagReqError {
-                        lines: config.right_offsets.clone(),
-                        flag: "INPUT".to_string(),
-                    }
-                    .into(),
-                })
-                .unwrap();
+
+            // Reads all the beams once, records the state, and publishes it if it
+            // changed. The interrupt line also falls for the PCF8575's other inputs,
+            // and for the rangefinder if JP2 is bridged (#50).
+            let read_beams = || {
+                let values = beam_handles
+                    .get_values()
+                    .map_err(|_e: gpio_cdev::Error| DecideError::Component {
+                        source: PeckError::GpioLineGetError.into(),
+                    })
+                    .unwrap();
+                let (left_vals, right_vals) = values.split_at(n_left);
+                let state = finchboard_state(left_vals, right_vals);
+                if record_state(&last_state, &state) {
+                    tracing::info!(
+                        "finchboard key interrupt - left key: {:?} - right key: {:?}",
+                        left_vals,
+                        right_vals
+                    );
+                    Self::send_state(&state, &sender);
+                } else {
+                    tracing::debug!(
+                        "finchboard key interrupt - left key: {:?} - right key: {:?}, unchanged",
+                        left_vals,
+                        right_vals
+                    );
+                }
+            };
 
             loop {
                 match interrupt.next().await {
                     Some(event) => match event.unwrap().event_type() {
                         EventType::RisingEdge => continue,
-                        EventType::FallingEdge => {
-                            let left_vals = left_handles
-                                .get_values()
-                                .map_err(|_e: gpio_cdev::Error| DecideError::Component {
-                                    source: PeckError::GpioLineGetError.into(),
-                                })
-                                .unwrap();
-                            let right_vals = right_handles
-                                .get_values()
-                                .map_err(|_e: gpio_cdev::Error| DecideError::Component {
-                                    source: PeckError::GpioLineGetError.into(),
-                                })
-                                .unwrap();
-
-                            let state = Self::State {
-                                peck_left: left_vals.iter().any(|&i| i == 1),
-                                peck_center: false,
-                                peck_right: right_vals.iter().any(|&i| i == 1),
-                            };
-                            // The interrupt line also falls for the PCF8575's other
-                            // inputs, and for the rangefinder if JP2 is bridged (#50).
-                            if record_state(&last_state, &state) {
-                                tracing::info!(
-                                    "finchboard key interrupt - left key: {:?} - right key: {:?}",
-                                    left_vals,
-                                    right_vals
-                                );
-                                Self::send_state(&state, &sender);
-                            } else {
-                                tracing::debug!(
-                                    "finchboard key interrupt - left key: {:?} - right key: {:?}, unchanged",
-                                    left_vals,
-                                    right_vals
-                                );
-                            }
-                        }
+                        EventType::FallingEdge => read_beams(),
                     },
                     None => {
                         tracing::warn!("empty event from finchboard interrupt!?")
                     }
                 };
-                let mut debounce = false;
-                while !debounce {
+                // Let the line settle. Edges in this window aren't read as they come,
+                // so chatter isn't published: a beak often breaks only one beam, with
+                // its detector near threshold, unlike a finger, which breaks both.
+                // A falling edge means an input changed since the last read, and the
+                // PCF8575 holds ~INT low until the port is read again (or the input
+                // changes back), so no further edge would come: read once more after
+                // the window, or the change is lost and the key looks stuck.
+                let mut missed_change = false;
+                loop {
                     tokio::select! {
-                        _ = interrupt.next() => {}
-                        _ = tokio::time::sleep(Duration::from_micros(20)) => {debounce=true}
+                        event = interrupt.next() => {
+                            if let Some(Ok(event)) = event {
+                                missed_change |= event.event_type() == EventType::FallingEdge;
+                            }
+                        }
+                        _ = tokio::time::sleep(DEBOUNCE) => break,
                     }
+                }
+                if missed_change {
+                    tracing::trace!("finchboard interrupt fell while settling; reading again");
+                    read_beams();
                 }
             }
         }));
@@ -409,6 +411,20 @@ impl Component for FinchboardKeys {
             task_handle.abort();
             assert!(task_handle.await.unwrap_err().is_cancelled());
         }
+    }
+}
+
+/// How long the finchboard keys wait for the interrupt line to settle after a read.
+/// Tokio's timer rounds this up to its 1 ms resolution.
+const DEBOUNCE: Duration = Duration::from_micros(20);
+
+/// The finchboard keys' state from the beam-break lines of each side: a side is
+/// pecked if any of its beams is broken (the beams are redundant).
+fn finchboard_state(left_vals: &[u8], right_vals: &[u8]) -> proto::KeyState {
+    proto::KeyState {
+        peck_left: left_vals.iter().any(|&i| i == 1),
+        peck_center: false,
+        peck_right: right_vals.iter().any(|&i| i == 1),
     }
 }
 
@@ -492,5 +508,21 @@ mod tests {
         let last = Mutex::new(proto::KeyState::default());
         record_state(&last, &keys(false, true, false));
         assert_eq!(*last.lock().unwrap(), keys(false, true, false));
+    }
+
+    #[test]
+    fn finchboard_state_is_any_beam_per_side() {
+        let values = [1, 0, 0, 0];
+        let (left, right) = values.split_at(2);
+        assert_eq!(finchboard_state(left, right), keys(true, false, false));
+        let values = [0, 0, 1, 1];
+        let (left, right) = values.split_at(2);
+        assert_eq!(finchboard_state(left, right), keys(false, false, true));
+        let values = [0, 1, 1, 0];
+        let (left, right) = values.split_at(2);
+        assert_eq!(finchboard_state(left, right), keys(true, false, true));
+        let values = [0, 0, 0, 0];
+        let (left, right) = values.split_at(2);
+        assert_eq!(finchboard_state(left, right), keys(false, false, false));
     }
 }
