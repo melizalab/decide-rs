@@ -135,41 +135,48 @@ impl Component for PeckboardKeys {
                 })
                 .unwrap();
 
+            // Reads the keys once, records the state, and publishes it if it changed
+            // and a key is down. Returns whether all keys are up.
+            let read_keys = || {
+                let values = key_handles
+                    .get_values()
+                    .map_err(|_e: gpio_cdev::Error| DecideError::Component {
+                        source: PeckError::GpioLineGetError.into(),
+                    })
+                    .unwrap();
+                let state = Self::State {
+                    peck_left: values[2] != 0,
+                    peck_center: values[1] != 0,
+                    peck_right: values[0] != 0,
+                };
+                let changed = record_state(&last_state, &state);
+                // A release is recorded for get_state but not published.
+                if values.iter().all(|&i| i == 0) {
+                    tracing::debug!("peck-key interrupted - all keys up, not published");
+                    return true;
+                } else if changed {
+                    tracing::info!(
+                        "peck-key interrupted - [right, center, left] values {:?}",
+                        values
+                    );
+                    Self::send_state(&state, &sender);
+                } else {
+                    tracing::debug!(
+                        "peck-key interrupted - [right, center, left] values {:?}, unchanged",
+                        values
+                    );
+                }
+                false
+            };
+
             'poll: loop {
                 match interrupt.next().await {
                     Some(event) => {
                         let evt = event.unwrap().event_type();
-                        if (evt == EventType::FallingEdge) | (evt == EventType::RisingEdge) {
-                            let values = key_handles
-                                .get_values()
-                                .map_err(|_e: gpio_cdev::Error| DecideError::Component {
-                                    source: PeckError::GpioLineGetError.into(),
-                                })
-                                .unwrap();
-                            let state = Self::State {
-                                peck_left: values[2] != 0,
-                                peck_center: values[1] != 0,
-                                peck_right: values[0] != 0,
-                            };
-                            let changed = record_state(&last_state, &state);
-                            // A release is recorded for get_state but not published.
-                            if values.iter().all(|&i| i == 0) {
-                                tracing::debug!(
-                                    "peck-key interrupted - all keys up, not published"
-                                );
-                                continue 'poll;
-                            } else if changed {
-                                tracing::info!(
-                                    "peck-key interrupted - [right, center, left] values {:?}",
-                                    values
-                                );
-                                Self::send_state(&state, &sender);
-                            } else {
-                                tracing::debug!(
-                                    "peck-key interrupted - [right, center, left] values {:?}, unchanged",
-                                    values
-                                );
-                            }
+                        if (evt == EventType::FallingEdge) | (evt == EventType::RisingEdge)
+                            && read_keys()
+                        {
+                            continue 'poll;
                         }
                     }
                     None => {
@@ -177,12 +184,28 @@ impl Component for PeckboardKeys {
                         continue 'poll;
                     }
                 };
-                let mut debounce = false;
-                while !debounce {
+                // Let the line settle. Edges in this window aren't read as they come.
+                // A falling edge means a key changed since the last read, and the
+                // PCF8575 holds its interrupt low until the port is read again (or the
+                // input changes back), so no further edge would come: read once more
+                // after the window, or the change is lost and, since a repeated state
+                // isn't published, the next peck with it (#61). A rising edge needs no
+                // read: it comes from the read itself, or from the keys returning to
+                // their last-read state.
+                let mut missed_change = false;
+                loop {
                     tokio::select! {
-                        _ = interrupt.next() => {}
-                        _ = tokio::time::sleep(Duration::from_micros(20)) => {debounce=true}
+                        event = interrupt.next() => {
+                            if let Some(Ok(event)) = event {
+                                missed_change |= event.event_type() == EventType::FallingEdge;
+                            }
+                        }
+                        _ = tokio::time::sleep(DEBOUNCE) => break,
                     }
+                }
+                if missed_change {
+                    tracing::trace!("peck-key interrupt fell while settling; reading again");
+                    read_keys();
                 }
             }
         }));
@@ -414,7 +437,7 @@ impl Component for FinchboardKeys {
     }
 }
 
-/// How long the finchboard keys wait for the interrupt line to settle after a read.
+/// How long the keys wait for the interrupt line to settle after a read.
 /// Tokio's timer rounds this up to its 1 ms resolution.
 const DEBOUNCE: Duration = Duration::from_micros(20);
 
