@@ -1,20 +1,23 @@
 use async_trait::async_trait;
 use chrono::prelude::*;
-use decide_protocol::{error::DecideError, Component, StateSender};
+use decide_protocol::{
+    error::{ClientError, DecideError},
+    Component, StateSender,
+};
 use serde::Deserialize;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{
-    atomic::{AtomicBool, AtomicU8, Ordering},
+    atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
     Arc,
 };
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
-use tokio::task::JoinHandle;
 use tokio::{
     self,
     time::{sleep, Duration},
 };
+use tokio::{sync::Notify, task::JoinHandle};
 
 pub mod proto {
     include!(concat!(env!("OUT_DIR"), "/_.rs"));
@@ -25,7 +28,10 @@ pub struct HouseLight {
     dyson: Arc<AtomicBool>,  // true if lights governed by sun position at lat/lon
     brightness: Arc<AtomicU8>,
     daytime: Arc<AtomicBool>,
-    interval_sec: u64,
+    /// Seconds between updates, shared with the update task (#39).
+    interval_sec: Arc<AtomicU64>,
+    /// Wakes the update task when the interval changes.
+    interval_changed: Arc<Notify>,
     config: Config,
     state_sender: StateSender,
     task_handle: Option<JoinHandle<()>>,
@@ -78,7 +84,8 @@ impl Component for HouseLight {
             dyson: Arc::new(AtomicBool::new(true)),
             brightness: Arc::new(AtomicU8::new(0)),
             daytime: Arc::new(AtomicBool::new(false)),
-            interval_sec: 300,
+            interval_sec: Arc::new(AtomicU64::new(300)),
+            interval_changed: Arc::new(Notify::new()),
             config,
             state_sender,
             task_handle: None,
@@ -91,6 +98,7 @@ impl Component for HouseLight {
         let brightness = self.brightness.clone();
         let daytime = self.daytime.clone();
         let interval_sec = self.interval_sec.clone();
+        let interval_changed = self.interval_changed.clone();
         let sender = self.state_sender.clone();
         //let period = config.period;
 
@@ -140,7 +148,11 @@ impl Component for HouseLight {
                         &sender,
                     );
                 }
-                sleep(Duration::from_secs(interval_sec)).await;
+                // A new interval takes effect at once, with an update now.
+                tokio::select! {
+                    _ = sleep(Duration::from_secs(interval_sec.load(Ordering::Relaxed))) => {}
+                    _ = interval_changed.notified() => {}
+                }
             }
         }));
         tracing::info!("house light initiated");
@@ -193,7 +205,13 @@ impl Component for HouseLight {
     }
 
     fn set_parameters(&mut self, params: Self::Params) -> decide_protocol::Result<()> {
-        self.interval_sec = params.clock_interval_sec as u64;
+        // 0 would publish in a tight loop.
+        if params.clock_interval_sec < 1 {
+            return Err(ClientError::InvalidParams.into());
+        }
+        self.interval_sec
+            .store(params.clock_interval_sec as u64, Ordering::Relaxed);
+        self.interval_changed.notify_one();
         Ok(())
     }
 
@@ -208,7 +226,7 @@ impl Component for HouseLight {
 
     fn get_parameters(&self) -> Self::Params {
         Self::Params {
-            clock_interval_sec: self.interval_sec as i64,
+            clock_interval_sec: self.interval_sec.load(Ordering::Relaxed) as i64,
         }
     }
 
