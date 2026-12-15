@@ -361,7 +361,9 @@ impl Component for FinchboardKeys {
                         tracing::warn!("empty event from finchboard interrupt!?")
                     }
                 };
-                // Let the line settle. Edges in this window aren't read as they come.
+                // Let the line settle. Edges in this window aren't read as they come,
+                // so chatter isn't published: a beak often breaks only one beam, with
+                // its detector near threshold, unlike a finger, which breaks both.
                 // A falling edge means an input changed since the last read, and the
                 // PCF8575 holds ~INT low until the port is read again (or the input
                 // changes back), so no further edge would come: read once more after
@@ -378,7 +380,7 @@ impl Component for FinchboardKeys {
                     }
                 }
                 if missed_change {
-                    tracing::debug!("finchboard interrupt fell while settling; reading again");
+                    tracing::trace!("finchboard interrupt fell while settling; reading again");
                     read_beams();
                 }
             }
