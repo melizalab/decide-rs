@@ -163,7 +163,6 @@ impl Component for MonoLed {
 
                             while Instant::now().duration_since(timer)
                                 < Duration::from_millis(blink_dur)
-                                && !stop_requested(&mut shutdown_rx)
                             {
                                 handle
                                     .set_value(alt_color.mono_as_value())
@@ -180,6 +179,11 @@ impl Component for MonoLed {
                                 } else {
                                     new_color
                                 };
+                                tokio::select! {
+                                    _ = sleep(BLINK_INTERVAL) => {}
+                                    // returns only once shutdown() drops the sender
+                                    _ = shutdown_rx.recv() => break,
+                                }
                             }
 
                             handle
@@ -380,7 +384,7 @@ impl Component for RGBLed {
                                     new_color
                                 };
                                 tokio::select! {
-                                    _ = sleep(Duration::from_millis(200)) => {}
+                                    _ = sleep(BLINK_INTERVAL) => {}
                                     // returns only once shutdown() drops the sender
                                     _ = shutdown_rx.recv() => break,
                                 }
@@ -454,8 +458,11 @@ impl Component for RGBLed {
     }
 }
 
+/// Time between toggles when an LED blinks (2.5 Hz).
+const BLINK_INTERVAL: Duration = Duration::from_millis(200);
+
 /// How long `shutdown()` waits for an LED task to turn its lines off. A blink
-/// toggles at most every 200 ms, so this is ample.
+/// stops waiting as soon as shutdown is requested, so this is ample.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// True once `shutdown()` has dropped the task's shutdown sender.
