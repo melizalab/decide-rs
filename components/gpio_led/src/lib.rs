@@ -10,7 +10,8 @@ use std::sync::{
 };
 use tokio::{
     self,
-    sync::mpsc::{self, Sender},
+    sync::mpsc::{self, Receiver, Sender},
+    task::JoinHandle,
     time::{sleep, Duration, Instant},
 };
 
@@ -21,6 +22,7 @@ pub struct MonoLed {
     blink_duration: Arc<AtomicU64>,
     state_sender: StateSender,
     shutdown: Option<Sender<bool>>,
+    task: Option<JoinHandle<()>>,
 }
 pub struct RGBLed {
     switch: Arc<AtomicBool>,
@@ -29,6 +31,7 @@ pub struct RGBLed {
     blink_duration: Arc<AtomicU64>,
     state_sender: StateSender,
     shutdown: Option<Sender<bool>>,
+    task: Option<JoinHandle<()>>,
 }
 
 #[derive(Deserialize)]
@@ -62,6 +65,7 @@ impl Component for MonoLed {
             blink_duration: Arc::new(AtomicU64::new(4000)),
             state_sender: sender,
             shutdown: None,
+            task: None,
         }
     }
 
@@ -107,9 +111,9 @@ impl Component for MonoLed {
             })
             .unwrap();
 
-        let _led_handle = tokio::spawn(async move {
+        self.task = Some(tokio::spawn(async move {
             loop {
-                if shutdown_rx.try_recv().unwrap_err() == mpsc::error::TryRecvError::Disconnected {
+                if stop_requested(&mut shutdown_rx) {
                     handle
                         .set_value(0)
                         .map_err(|_e| DecideError::Component {
@@ -159,6 +163,7 @@ impl Component for MonoLed {
 
                             while Instant::now().duration_since(timer)
                                 < Duration::from_millis(blink_dur)
+                                && !stop_requested(&mut shutdown_rx)
                             {
                                 handle
                                     .set_value(alt_color.mono_as_value())
@@ -203,7 +208,7 @@ impl Component for MonoLed {
                     tokio::time::sleep(Duration::from_micros(100)).await;
                 }
             }
-        });
+        }));
         self.shutdown = Some(shutdown_tx);
         tracing::info!("mono led initiated")
     }
@@ -240,8 +245,7 @@ impl Component for MonoLed {
     }
 
     async fn shutdown(&mut self) {
-        let shutdown_tx = self.shutdown.take().unwrap();
-        drop(shutdown_tx);
+        stop_task("mono led", self.shutdown.take(), self.task.take()).await;
     }
 }
 
@@ -261,6 +265,7 @@ impl Component for RGBLed {
             blink_duration: Arc::new(AtomicU64::new(4000)),
             state_sender: sender,
             shutdown: None,
+            task: None,
         }
     }
 
@@ -306,9 +311,9 @@ impl Component for RGBLed {
             })
             .unwrap();
 
-        let _led_handle = tokio::spawn(async move {
+        self.task = Some(tokio::spawn(async move {
             loop {
-                if shutdown_rx.try_recv().unwrap_err() == mpsc::error::TryRecvError::Disconnected {
+                if stop_requested(&mut shutdown_rx) {
                     handle
                         .set_values(&LedColor::Off.as_value())
                         .map_err(|_e| DecideError::Component {
@@ -374,7 +379,11 @@ impl Component for RGBLed {
                                 } else {
                                     new_color
                                 };
-                                sleep(Duration::from_millis(200)).await;
+                                tokio::select! {
+                                    _ = sleep(Duration::from_millis(200)) => {}
+                                    // returns only once shutdown() drops the sender
+                                    _ = shutdown_rx.recv() => break,
+                                }
                             }
 
                             handle
@@ -403,7 +412,7 @@ impl Component for RGBLed {
                     tokio::time::sleep(Duration::from_micros(100)).await;
                 }
             }
-        });
+        }));
         self.shutdown = Some(shutdown_tx);
         tracing::info!("rgb led initiated")
     }
@@ -441,8 +450,39 @@ impl Component for RGBLed {
     }
 
     async fn shutdown(&mut self) {
-        let shutdown_tx = self.shutdown.take().unwrap();
-        drop(shutdown_tx);
+        stop_task("rgb led", self.shutdown.take(), self.task.take()).await;
+    }
+}
+
+/// How long `shutdown()` waits for an LED task to turn its lines off. A blink
+/// toggles at most every 200 ms, so this is ample.
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// True once `shutdown()` has dropped the task's shutdown sender.
+fn stop_requested(shutdown_rx: &mut Receiver<bool>) -> bool {
+    matches!(
+        shutdown_rx.try_recv(),
+        Err(mpsc::error::TryRecvError::Disconnected)
+    )
+}
+
+/// Tells an LED task to stop and waits for it to turn its lines off (#32). GPIO
+/// lines keep their last value after they're released, so if the runtime cancelled
+/// the task instead, the LED could be left lit.
+async fn stop_task(led: &str, shutdown: Option<Sender<bool>>, task: Option<JoinHandle<()>>) {
+    drop(shutdown);
+    let Some(mut task) = task else {
+        return;
+    };
+    match tokio::time::timeout(SHUTDOWN_TIMEOUT, &mut task).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => tracing::error!("{led} task failed: {e}"),
+        Err(_) => {
+            task.abort();
+            tracing::error!(
+                "{led} task did not stop within {SHUTDOWN_TIMEOUT:?}; the LED may be left on"
+            );
+        }
     }
 }
 
