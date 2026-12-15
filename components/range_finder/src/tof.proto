@@ -2,6 +2,10 @@ syntax = "proto3";
 
 message TofState {
   bool polling = 1;
+  // True while the moving average of the range is inside (min_range, max_range):
+  // something, normally the bird on the perch, is in the detection window, like a
+  // broken beam in a tripwire. Consider renaming it `occupied` when the state
+  // becomes JSON in 2.0 (DCDC02); renaming it in 1.x would break py_crust.
   bool blocking = 2;
 }
 

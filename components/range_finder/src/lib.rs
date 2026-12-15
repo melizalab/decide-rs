@@ -69,7 +69,7 @@ impl Component for TofSensor {
 
     fn new(config: Self::Config, state_sender: StateSender) -> Self {
         TofSensor {
-            polling: Arc::new(AtomicU32::new(POLLING_ON)),
+            polling: Arc::new(AtomicU32::new(initial_polling(&config))),
             blocking: Arc::new(AtomicBool::new(false)),
             range: Arc::new([
                 AtomicU16::new(config.min_range),
@@ -85,6 +85,7 @@ impl Component for TofSensor {
 
         let obj_range = Arc::clone(&self.range);
         let obj_polling = Arc::clone(&self.polling);
+        let obj_blocking = Arc::clone(&self.blocking);
 
         let trip_handle = tokio::spawn(async move {
             let dev = i2c::LinuxI2c::new(
@@ -103,7 +104,6 @@ impl Component for TofSensor {
                 .map(|r| r.load(Ordering::Relaxed))
                 .collect::<Vec<u16>>();
             let timing = vec![config.budget.clamp(10, 200), config.interval];
-            let mut blocking = false;
 
             retry!("vl53l4cd init", async { sensor.init().await })
                 .map_err(|_e| DecideError::Component {
@@ -153,28 +153,16 @@ impl Component for TofSensor {
                             if measure.is_valid() {
                                 rolling_range.add_sample(measure.distance);
                                 mean_range = rolling_range.get_average();
-                                if (mean_range > range[0]) & (mean_range < range[1]) & (!blocking) {
-                                    tracing::info!("rangefinder blocked!");
-                                    Self::send_state(
-                                        &Self::State {
-                                            polling: true,
-                                            blocking: true,
-                                        },
-                                        &sender,
-                                    );
-                                    blocking = true
-                                } else if blocking
-                                    & ((mean_range < range[0]) | (mean_range > range[1]))
+                                if let Some(blocking) =
+                                    update_blocking(&obj_blocking, mean_range, &range)
                                 {
-                                    tracing::info!("rangefinder unblocked!");
                                     Self::send_state(
                                         &Self::State {
                                             polling: true,
-                                            blocking: false,
+                                            blocking,
                                         },
                                         &sender,
                                     );
-                                    blocking = false
                                 }
                             }
                         }
@@ -183,6 +171,9 @@ impl Component for TofSensor {
                 if let Err(e) = sensor.stop_ranging().await {
                     tracing::error!("rangefinder vl53l4cd could not stop ranging: {e:?}");
                 }
+                // The last reading is stale once polling stops.
+                obj_blocking.store(false, Ordering::Release);
+                rolling_range = NoSumSMA::new();
             }
             tracing::debug!("rangefinder vl53l4cd task stopped");
         });
@@ -235,7 +226,7 @@ impl Component for Prox4040Sensor {
 
     fn new(config: Self::Config, state_sender: StateSender) -> Self {
         Prox4040Sensor {
-            polling: Arc::new(AtomicU32::new(POLLING_ON)),
+            polling: Arc::new(AtomicU32::new(initial_polling(&config))),
             blocking: Arc::new(AtomicBool::new(false)),
             range: Arc::new([
                 AtomicU16::new(config.min_range),
@@ -251,6 +242,7 @@ impl Component for Prox4040Sensor {
 
         let obj_range = Arc::clone(&self.range);
         let obj_polling = Arc::clone(&self.polling);
+        let obj_blocking = Arc::clone(&self.blocking);
 
         let trip_handle = tokio::spawn(async move {
             let dev = i2c::LinuxI2c::new(
@@ -269,7 +261,6 @@ impl Component for Prox4040Sensor {
                 .iter()
                 .map(|r| r.load(Ordering::Relaxed))
                 .collect::<Vec<u16>>();
-            let mut blocking = false;
 
             retry!("vcnl4040 init", async { sensor.init(false).await })
                 .map_err(|_e| DecideError::Component {
@@ -348,28 +339,19 @@ impl Component for Prox4040Sensor {
                     };
                     rolling_range.add_sample(distance);
                     mean_range = rolling_range.get_average();
-                    if (mean_range > range[0]) & (mean_range < range[1]) & (!blocking) {
-                        tracing::info!("rangefinder blocked!");
+                    if let Some(blocking) = update_blocking(&obj_blocking, mean_range, &range) {
                         Self::send_state(
                             &Self::State {
                                 polling: true,
-                                blocking: true,
+                                blocking,
                             },
                             &sender,
                         );
-                        blocking = true
-                    } else if blocking & ((mean_range < range[0]) | (mean_range > range[1])) {
-                        tracing::info!("rangefinder unblocked!");
-                        Self::send_state(
-                            &Self::State {
-                                polling: true,
-                                blocking: false,
-                            },
-                            &sender,
-                        );
-                        blocking = false
                     }
                 }
+                // The last reading is stale once polling stops.
+                obj_blocking.store(false, Ordering::Release);
+                rolling_range = NoSumSMA::new();
             }
             // Stop the proximity measurements, and with them the IR LED's pulses.
             if let Err(e) = sensor.enable_proximity(false).await {
@@ -453,6 +435,30 @@ impl ErrorCount {
     }
 }
 
+/// Updates `blocking` from the moving average of the range, and returns the new
+/// value if it changed. The beam is blocked when the average is strictly inside
+/// `range` and clear when it is strictly outside; at either limit it stays as it was.
+/// `blocking` is shared with `get_state`, which used to report it as always false
+/// (#46).
+fn update_blocking(blocking: &AtomicBool, mean_range: u16, range: &[u16]) -> Option<bool> {
+    let was_blocking = blocking.load(Ordering::Acquire);
+    let inside = mean_range > range[0] && mean_range < range[1];
+    let outside = mean_range < range[0] || mean_range > range[1];
+    let now_blocking = if inside && !was_blocking {
+        true
+    } else if outside && was_blocking {
+        false
+    } else {
+        return None;
+    };
+    blocking.store(now_blocking, Ordering::Release);
+    tracing::info!(
+        "rangefinder {}!",
+        if now_blocking { "blocked" } else { "unblocked" }
+    );
+    Some(now_blocking)
+}
+
 /// Blocks while polling is off. Returns true when polling is on, and false once
 /// shutdown has begun.
 ///
@@ -500,6 +506,24 @@ pub struct Config {
     interval: u32,
     min_range: u16,
     max_range: u16,
+    /// Whether the sensor starts polling when the controller starts (#52). Clients
+    /// turn polling on and off with a state change. Defaults to true, which
+    /// py_crust's rangefinder experiments rely on.
+    #[serde(default = "polling_default")]
+    polling: bool,
+}
+
+fn polling_default() -> bool {
+    true
+}
+
+/// The value `polling` starts at, from the configuration.
+fn initial_polling(config: &Config) -> u32 {
+    if config.polling {
+        POLLING_ON
+    } else {
+        POLLING_OFF
+    }
 }
 
 #[derive(Error, Debug)]
@@ -618,5 +642,58 @@ mod tests {
             }
             errors.reset();
         }
+    }
+
+    // The shared flag follows the beam, so get_state reports it (#46).
+    #[test]
+    fn update_blocking_sets_the_shared_flag() {
+        let blocking = AtomicBool::new(false);
+        let range = [20, 180];
+        assert_eq!(update_blocking(&blocking, 300, &range), None);
+        assert_eq!(update_blocking(&blocking, 100, &range), Some(true));
+        assert!(blocking.load(Ordering::Acquire));
+        assert_eq!(update_blocking(&blocking, 90, &range), None);
+        assert_eq!(update_blocking(&blocking, 200, &range), Some(false));
+        assert!(!blocking.load(Ordering::Acquire));
+    }
+
+    // At either limit the beam keeps its last state.
+    #[test]
+    fn update_blocking_holds_at_the_limits() {
+        let blocking = AtomicBool::new(false);
+        let range = [20, 180];
+        assert_eq!(update_blocking(&blocking, 20, &range), None);
+        assert_eq!(update_blocking(&blocking, 180, &range), None);
+        assert!(!blocking.load(Ordering::Acquire));
+        blocking.store(true, Ordering::Release);
+        assert_eq!(update_blocking(&blocking, 20, &range), None);
+        assert_eq!(update_blocking(&blocking, 180, &range), None);
+        assert!(blocking.load(Ordering::Acquire));
+    }
+
+    fn config(yaml: &str) -> Config {
+        serde_yaml::from_str(yaml).unwrap()
+    }
+
+    const VL53L4CD_CONFIG: &str = "
+i2c_bus: /dev/i2c-1
+budget: 50
+interval: 0
+min_range: 20
+max_range: 180
+";
+
+    // Existing configurations keep polling from startup (#52).
+    #[test]
+    fn polling_starts_on_by_default() {
+        assert_eq!(initial_polling(&config(VL53L4CD_CONFIG)), POLLING_ON);
+    }
+
+    #[test]
+    fn polling_can_start_off() {
+        let off = config(&format!("{VL53L4CD_CONFIG}polling: false\n"));
+        assert_eq!(initial_polling(&off), POLLING_OFF);
+        let on = config(&format!("{VL53L4CD_CONFIG}polling: true\n"));
+        assert_eq!(initial_polling(&on), POLLING_ON);
     }
 }

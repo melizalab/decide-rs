@@ -23,6 +23,9 @@ linux-embedded-hal-async = {path = './linux-embedded-hal-async'}
 i2cdev = "0.6.1"
 simple_moving_average = "1.0.2"
 
+[dev-dependencies]
+serde_yaml = "0.9.14"
+
 [build-dependencies]
 prost-build = "0.14.4"
 protobuf-src = "1.1.0"

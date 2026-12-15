@@ -1989,6 +1989,7 @@ dependencies = [
  "prost-types",
  "protobuf-src",
  "serde",
+ "serde_yaml",
  "simple_moving_average",
  "thiserror 2.0.21",
  "tokio",
