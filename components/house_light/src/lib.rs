@@ -46,10 +46,11 @@ impl Component for HouseLight {
         if !Path::new(&pwm_address).exists() {
             let export_loc = String::from("/sys/class/pwm/pwmchip2/export");
             fs::write(export_loc.clone(), "1")
-                .map_err(|_e| DecideError::Component {
+                .map_err(|e| DecideError::Component {
                     source: HouseLightError::WriteError {
                         path: export_loc.clone(),
                         value: "1".to_string(),
+                        source: e,
                     }
                     .into(),
                 })
@@ -59,11 +60,13 @@ impl Component for HouseLight {
         let configs: Vec<&str> = vec!["period", &period, "polarity", "inversed", "enable", "1"];
         for pair in configs.chunks(2) {
             let write_loc = format!("{}{}", pwm_address, pair[0]);
-            fs::write(write_loc.clone(), pair[1])
-                .map_err(|_e| DecideError::Component {
+            wait_until_writable(&write_loc, EXPORT_TIMEOUT)
+                .and_then(|()| fs::write(&write_loc, pair[1]))
+                .map_err(|e| DecideError::Component {
                     source: HouseLightError::WriteError {
                         path: write_loc,
                         value: pair[1].to_string(),
+                        source: e,
                     }
                     .into(),
                 })
@@ -257,15 +260,34 @@ impl HouseLight {
             })
             .unwrap();
         fs::write(path.clone(), duty_cycle.to_string())
-            .map_err(|_e| DecideError::Component {
+            .map_err(|e| DecideError::Component {
                 source: HouseLightError::WriteError {
                     path: pwm_path.clone(),
                     value: duty_cycle.to_string(),
+                    source: e,
                 }
                 .into(),
             })
             .unwrap();
         tracing::info!("house light brightness set to {:?} ", new_brightness);
+    }
+}
+
+/// How long to wait for a newly exported PWM channel to become writable.
+const EXPORT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Waits until `path` can be opened for writing. A PWM channel that was just
+/// exported belongs to root until udev gives the gpio group access, a few
+/// milliseconds later, so writing at once fails unless the controller runs as root
+/// (#43). Returns the last error if it still can't be opened after `timeout`.
+fn wait_until_writable(path: &str, timeout: std::time::Duration) -> std::io::Result<()> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match std::fs::OpenOptions::new().write(true).open(path) {
+            Ok(_) => return Ok(()),
+            Err(e) if std::time::Instant::now() >= deadline => return Err(e),
+            Err(_) => std::thread::sleep(std::time::Duration::from_millis(10)),
+        }
     }
 }
 
@@ -284,8 +306,12 @@ pub struct Config {
 pub enum HouseLightError {
     #[error("could not find file for writing brightness value: {requested:?}")]
     InvalidFs { requested: String },
-    #[error("could not write value {value:?} to file {path:?}")]
-    WriteError { path: String, value: String },
+    #[error("could not write value {value:?} to file {path:?}: {source}")]
+    WriteError {
+        path: String,
+        value: String,
+        source: std::io::Error,
+    },
     #[error("could not acquire Unix-Epoch time from system")]
     SysTimeError,
 }
