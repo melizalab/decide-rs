@@ -53,10 +53,11 @@ impl Component for StepperMotor {
             {
                 let export_loc = format!("/sys/class/pwm/{}/export", chip_address);
                 fs::write(export_loc.clone(), pwm_address)
-                    .map_err(|_e| DecideError::Component {
+                    .map_err(|e| DecideError::Component {
                         source: StepperMotorError::WriteError {
                             path: export_loc,
                             value: pwm_address.to_string(),
+                            source: e,
                         }
                         .into(),
                     })
@@ -68,11 +69,13 @@ impl Component for StepperMotor {
                     "/sys/class/pwm/{}/pwm{}/{}",
                     chip_address, pwm_address, pair[0]
                 );
-                fs::write(write_loc.clone(), pair[1])
-                    .map_err(|_e| DecideError::Component {
+                wait_until_writable(&write_loc, Self::EXPORT_TIMEOUT)
+                    .and_then(|()| fs::write(&write_loc, pair[1]))
+                    .map_err(|e| DecideError::Component {
                         source: StepperMotorError::WriteError {
                             path: write_loc,
                             value: pair[1].to_string(),
+                            source: e,
                         }
                         .into(),
                     })
@@ -252,6 +255,8 @@ struct LinesVal([u8; 2]);
 impl StepperMotor {
     const PWM_CHANNELS: [&'static str; 2] = ["0", "1"];
     const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
+    /// How long to wait for a newly exported PWM channel to become writable.
+    const EXPORT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
     const NUM_HALF_STEPS: usize = 8;
     const ALL_OFF: LinesVal = LinesVal([0, 0]);
     const HALF_STEPS: [(LinesVal, LinesVal); 8] = [
@@ -470,8 +475,12 @@ pub struct Config {
 
 #[derive(Error, Debug)]
 pub enum StepperMotorError {
-    #[error("could not write value {value:?} to file {path:?}")]
-    WriteError { path: String, value: String },
+    #[error("could not write value {value:?} to file {path:?}: {source}")]
+    WriteError {
+        path: String,
+        value: String,
+        source: std::io::Error,
+    },
     #[error("could not initialize gpio device {dev:?}")]
     GpioChipError { dev: String },
     #[error("could not request lines {line:?} from gpio device")]
@@ -488,6 +497,21 @@ pub enum StepperMotorError {
     SendError,
 }
 
+/// Waits until `path` can be opened for writing. A PWM channel that was just
+/// exported belongs to root until udev gives the gpio group access, a few
+/// milliseconds later, so writing at once fails unless the controller runs as root
+/// (#43). Returns the last error if it still can't be opened after `timeout`.
+fn wait_until_writable(path: &str, timeout: std::time::Duration) -> std::io::Result<()> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match std::fs::OpenOptions::new().write(true).open(path) {
+            Ok(_) => return Ok(()),
+            Err(e) if std::time::Instant::now() >= deadline => return Err(e),
+            Err(_) => std::thread::sleep(std::time::Duration::from_millis(10)),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -499,5 +523,21 @@ mod tests {
         assert_eq!(StepperMotor::next_step(last, true), 0);
         assert_eq!(StepperMotor::next_step(3, true), 4);
         assert_eq!(StepperMotor::next_step(3, false), 2);
+    }
+
+    #[test]
+    fn waits_for_a_writable_file() {
+        use std::time::{Duration, Instant};
+        let path = std::env::temp_dir().join(format!("stepper-test-{}", std::process::id()));
+        std::fs::write(&path, "").unwrap();
+        let path = path.to_str().unwrap().to_string();
+        assert!(wait_until_writable(&path, Duration::ZERO).is_ok());
+        std::fs::remove_file(&path).unwrap();
+
+        // A file that never appears fails once the timeout has passed.
+        let start = Instant::now();
+        let result = wait_until_writable(&path, Duration::from_millis(50));
+        assert!(result.is_err());
+        assert!(start.elapsed() >= Duration::from_millis(50));
     }
 }
