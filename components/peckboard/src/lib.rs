@@ -154,6 +154,9 @@ impl Component for PeckboardKeys {
                             let changed = record_state(&last_state, &state);
                             // A release is recorded for get_state but not published.
                             if values.iter().all(|&i| i == 0) {
+                                tracing::debug!(
+                                    "peck-key interrupted - all keys up, not published"
+                                );
                                 continue 'poll;
                             } else if changed {
                                 tracing::info!(
@@ -161,6 +164,11 @@ impl Component for PeckboardKeys {
                                     values
                                 );
                                 Self::send_state(&state, &sender);
+                            } else {
+                                tracing::debug!(
+                                    "peck-key interrupted - [right, center, left] values {:?}, unchanged",
+                                    values
+                                );
                             }
                         }
                     }
@@ -353,6 +361,12 @@ impl Component for FinchboardKeys {
                                     right_vals
                                 );
                                 Self::send_state(&state, &sender);
+                            } else {
+                                tracing::debug!(
+                                    "finchboard key interrupt - left key: {:?} - right key: {:?}, unchanged",
+                                    left_vals,
+                                    right_vals
+                                );
                             }
                         }
                     },
