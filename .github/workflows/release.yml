@@ -45,5 +45,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          # A tag with a pre-release suffix (v1.2.0-alpha.1) is published as a
+          # pre-release, so it isn't shown as the latest release.
+          prerelease=()
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then
+            prerelease=(--prerelease)
+          fi
           gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes \
-            "$ASSET" "$ASSET.sha256"
+            "${prerelease[@]}" "$ASSET" "$ASSET.sha256"
