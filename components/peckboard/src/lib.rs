@@ -14,6 +14,8 @@ pub struct PeckboardKeys {
     state_sender: StateSender,
     task_handle: Option<JoinHandle<()>>,
     last_state: Arc<Mutex<proto::KeyState>>,
+    /// The IR emitters, held so shutdown can turn them off (#34).
+    ir_handle: Option<MultiLineHandle>,
 }
 
 pub struct FinchboardKeys {
@@ -37,6 +39,7 @@ impl Component for PeckboardKeys {
         PeckboardKeys {
             state_sender: sender,
             task_handle: None,
+            ir_handle: None,
             last_state: Arc::new(Mutex::new(proto::KeyState::default())),
         }
     }
@@ -44,6 +47,36 @@ impl Component for PeckboardKeys {
     async fn init(&mut self, config: Self::Config) {
         let sender = self.state_sender.clone();
         let last_state = self.last_state.clone();
+
+        let mut chip4 = Chip::new(&config.device_chip)
+            .map_err(|_e| DecideError::Component {
+                source: PeckError::GpioChipError {
+                    dev: config.device_chip.clone(),
+                }
+                .into(),
+            })
+            .unwrap();
+        // Turn the IR emitters on, and keep the handle to turn them off on shutdown.
+        let ir_handle = chip4
+            .get_lines(&config.ir_offsets)
+            .map_err(|_e| DecideError::Component {
+                source: PeckError::GpioLineReqError {
+                    lines: config.ir_offsets.clone(),
+                    dev: config.device_chip.clone(),
+                }
+                .into(),
+            })
+            .unwrap()
+            .request(LineRequestFlags::OUTPUT, &[1, 1, 1], "peck-key-ir")
+            .map_err(|_e| DecideError::Component {
+                source: PeckError::GpioFlagReqError {
+                    lines: config.ir_offsets.clone(),
+                    flag: "OUTPUT".to_string(),
+                }
+                .into(),
+            })
+            .unwrap();
+        self.ir_handle = Some(ir_handle);
 
         self.task_handle = Some(tokio::spawn(async move {
             let mut chip2 = Chip::new(&config.interrupt_chip)
@@ -88,33 +121,6 @@ impl Component for PeckboardKeys {
             })
             .unwrap();
 
-            let mut chip4 = Chip::new(&config.device_chip)
-                .map_err(|_e| DecideError::Component {
-                    source: PeckError::GpioChipError {
-                        dev: config.device_chip.clone(),
-                    }
-                    .into(),
-                })
-                .unwrap();
-            chip4
-                .get_lines(&config.ir_offsets)
-                .map_err(|_e| DecideError::Component {
-                    source: PeckError::GpioLineReqError {
-                        lines: config.ir_offsets.clone(),
-                        dev: config.device_chip.clone(),
-                    }
-                    .into(),
-                })
-                .unwrap()
-                .request(LineRequestFlags::OUTPUT, &[1, 1, 1], "peck-key-ir")
-                .map_err(|_e| DecideError::Component {
-                    source: PeckError::GpioFlagReqError {
-                        lines: config.ir_offsets.clone(),
-                        flag: "OUTPUT".to_string(),
-                    }
-                    .into(),
-                })
-                .unwrap();
             let key_handles: MultiLineHandle = chip4
                 .get_lines(&config.key_offsets)
                 .map_err(|_e| DecideError::Component {
@@ -234,6 +240,13 @@ impl Component for PeckboardKeys {
         if let Some(task_handle) = self.task_handle.take() {
             task_handle.abort();
             assert!(task_handle.await.unwrap_err().is_cancelled());
+        }
+        // The lines keep their value once released, so the emitters stay off.
+        if let Some(ir_handle) = self.ir_handle.take() {
+            match ir_handle.set_values(&vec![0; ir_handle.num_lines()]) {
+                Ok(()) => tracing::debug!("peck-key IR emitters off"),
+                Err(e) => tracing::error!("could not turn off the peck-key IR emitters: {}", e),
+            }
         }
     }
 }
