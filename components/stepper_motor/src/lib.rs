@@ -366,6 +366,16 @@ impl StepperMotor {
         state
     }
 
+    /// The half step after `step` in the given direction (true is forward). Going
+    /// back from 0 wraps to the last half step without underflowing (#41).
+    fn next_step(step: usize, direction: bool) -> usize {
+        if direction {
+            (step + 1) % Self::NUM_HALF_STEPS
+        } else {
+            (step + Self::NUM_HALF_STEPS - 1) % Self::NUM_HALF_STEPS
+        }
+    }
+
     async fn run_motor(
         mut step: usize,
         handle1: &MultiLineHandle,
@@ -373,7 +383,7 @@ impl StepperMotor {
         direction: bool,
     ) -> usize {
         if direction {
-            step = (step + 1) % Self::NUM_HALF_STEPS;
+            step = Self::next_step(step, direction);
             let step_1_values = &Self::HALF_STEPS[step].0;
             let step_3_values = &Self::HALF_STEPS[step].1;
             handle1
@@ -395,7 +405,7 @@ impl StepperMotor {
                 })
                 .unwrap();
         } else {
-            step = (step - 1) % Self::NUM_HALF_STEPS;
+            step = Self::next_step(step, direction);
             let step_1_values = &Self::HALF_STEPS[step].0;
             let step_3_values = &Self::HALF_STEPS[step].1;
             handle1
@@ -476,4 +486,18 @@ pub enum StepperMotorError {
     GpioAsyncEventError,
     #[error("could not send state update")]
     SendError,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn steps_wrap_both_ways() {
+        let last = StepperMotor::NUM_HALF_STEPS - 1;
+        assert_eq!(StepperMotor::next_step(0, false), last);
+        assert_eq!(StepperMotor::next_step(last, true), 0);
+        assert_eq!(StepperMotor::next_step(3, true), 4);
+        assert_eq!(StepperMotor::next_step(3, false), 2);
+    }
 }
