@@ -233,7 +233,12 @@ impl Component for HouseLight {
     async fn shutdown(&mut self) {
         if let Some(task_handle) = self.task_handle.take() {
             task_handle.abort();
-            assert!(task_handle.await.unwrap_err().is_cancelled());
+            match task_handle.await {
+                Err(e) if e.is_cancelled() => {}
+                // A panic, such as failing to open the hardware at startup (#37).
+                Err(e) => tracing::error!("house light task failed: {e}"),
+                Ok(()) => tracing::warn!("house light task had already stopped"),
+            }
         }
     }
 }

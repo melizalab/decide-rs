@@ -118,7 +118,12 @@ impl Component for GpioSwitch {
     async fn shutdown(&mut self) {
         if let Some(task_handle) = self.task_handle.take() {
             task_handle.abort();
-            assert!(task_handle.await.unwrap_err().is_cancelled());
+            match task_handle.await {
+                Err(e) if e.is_cancelled() => {}
+                // A panic, such as failing to open the hardware at startup (#37).
+                Err(e) => tracing::error!("gpio switch task failed: {e}"),
+                Ok(()) => tracing::warn!("gpio switch task had already stopped"),
+            }
         }
     }
 }

@@ -93,7 +93,12 @@ impl Component for Lights {
     async fn shutdown(&mut self) {
         if let Some(task_handle) = self.task_handle.take() {
             task_handle.abort();
-            task_handle.await.unwrap_err();
+            match task_handle.await {
+                Err(e) if e.is_cancelled() => {}
+                // A panic, such as failing to open the hardware at startup (#37).
+                Err(e) => tracing::error!("lights task failed: {e}"),
+                Ok(()) => tracing::warn!("lights task had already stopped"),
+            }
         }
     }
 }

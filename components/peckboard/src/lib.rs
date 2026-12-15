@@ -239,7 +239,12 @@ impl Component for PeckboardKeys {
     async fn shutdown(&mut self) {
         if let Some(task_handle) = self.task_handle.take() {
             task_handle.abort();
-            assert!(task_handle.await.unwrap_err().is_cancelled());
+            match task_handle.await {
+                Err(e) if e.is_cancelled() => {}
+                // A panic, such as failing to open the hardware at startup (#37).
+                Err(e) => tracing::error!("peck-key task failed: {e}"),
+                Ok(()) => tracing::warn!("peck-key task had already stopped"),
+            }
         }
         // The lines keep their value once released, so the emitters stay off.
         if let Some(ir_handle) = self.ir_handle.take() {
@@ -445,7 +450,12 @@ impl Component for FinchboardKeys {
     async fn shutdown(&mut self) {
         if let Some(task_handle) = self.task_handle.take() {
             task_handle.abort();
-            assert!(task_handle.await.unwrap_err().is_cancelled());
+            match task_handle.await {
+                Err(e) if e.is_cancelled() => {}
+                // A panic, such as failing to open the hardware at startup (#37).
+                Err(e) => tracing::error!("finchboard key task failed: {e}"),
+                Ok(()) => tracing::warn!("finchboard key task had already stopped"),
+            }
         }
     }
 }
