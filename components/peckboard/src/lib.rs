@@ -33,9 +33,6 @@ impl Component for PeckboardKeys {
     const PARAMS_TYPE_URL: &'static str = "type.googleapis.com/KeyParams";
 
     fn new(_config: Self::Config, sender: StateSender) -> Self {
-        if !Path::new("/sys/class/i2c-adapter/i2c-1/1-0020").exists() {
-            panic!("{}", PeckError::MissingDevice);
-        };
         PeckboardKeys {
             state_sender: sender,
             task_handle: None,
@@ -45,6 +42,11 @@ impl Component for PeckboardKeys {
     }
 
     async fn init(&mut self, config: Self::Config) {
+        // Checked here rather than in new(), so a missing board stops startup
+        // cleanly (#68).
+        if !Path::new("/sys/class/i2c-adapter/i2c-1/1-0020").exists() {
+            panic!("{}", PeckError::MissingDevice);
+        };
         let sender = self.state_sender.clone();
         let last_state = self.last_state.clone();
 
@@ -78,69 +80,70 @@ impl Component for PeckboardKeys {
             .unwrap();
         self.ir_handle = Some(ir_handle);
 
-        self.task_handle = Some(tokio::spawn(async move {
-            let mut chip2 = Chip::new(&config.interrupt_chip)
-                .map_err(|_e| DecideError::Component {
-                    source: PeckError::GpioChipError {
-                        dev: config.interrupt_chip.clone(),
-                    }
-                    .into(),
-                })
-                .unwrap();
-            let interrupt_offset = chip2
-                .get_line(config.interrupt_offset.clone())
-                .map_err(|_e| DecideError::Component {
-                    source: PeckError::GpioLineReqError {
-                        lines: vec![config.interrupt_offset],
-                        dev: config.interrupt_chip.clone(),
-                    }
-                    .into(),
-                })
-                .unwrap();
-            let mut interrupt = AsyncLineEventHandle::new(
-                interrupt_offset
-                    .events(
-                        LineRequestFlags::INPUT,
-                        EventRequestFlags::BOTH_EDGES, // we're interested in capturing FALLING_EDGE
-                        "peck-key-interrupt", // but oddly setting flags to FALLING_EDGE still
-                    ) // gives us both edges.
-                    .map_err(|_e| DecideError::Component {
-                        source: PeckError::GpioFlagReqError {
-                            lines: vec![config.interrupt_offset],
-                            flag: "INPUT".to_string(),
-                        }
-                        .into(),
-                    })
-                    .unwrap(),
-            )
+        // Open the lines before spawning the task, so a failure stops startup (#68).
+        let mut chip2 = Chip::new(&config.interrupt_chip)
             .map_err(|_e| DecideError::Component {
-                source: PeckError::GpioAsyncLineError {
-                    line: config.interrupt_offset,
+                source: PeckError::GpioChipError {
+                    dev: config.interrupt_chip.clone(),
+                }
+                .into(),
+            })
+            .unwrap();
+        let interrupt_offset = chip2
+            .get_line(config.interrupt_offset.clone())
+            .map_err(|_e| DecideError::Component {
+                source: PeckError::GpioLineReqError {
+                    lines: vec![config.interrupt_offset],
+                    dev: config.interrupt_chip.clone(),
+                }
+                .into(),
+            })
+            .unwrap();
+        let mut interrupt = AsyncLineEventHandle::new(
+            interrupt_offset
+                .events(
+                    LineRequestFlags::INPUT,
+                    EventRequestFlags::BOTH_EDGES, // we're interested in capturing FALLING_EDGE
+                    "peck-key-interrupt",          // but oddly setting flags to FALLING_EDGE still
+                ) // gives us both edges.
+                .map_err(|_e| DecideError::Component {
+                    source: PeckError::GpioFlagReqError {
+                        lines: vec![config.interrupt_offset],
+                        flag: "INPUT".to_string(),
+                    }
+                    .into(),
+                })
+                .unwrap(),
+        )
+        .map_err(|_e| DecideError::Component {
+            source: PeckError::GpioAsyncLineError {
+                line: config.interrupt_offset,
+            }
+            .into(),
+        })
+        .unwrap();
+
+        let key_handles: MultiLineHandle = chip4
+            .get_lines(&config.key_offsets)
+            .map_err(|_e| DecideError::Component {
+                source: PeckError::GpioLineReqError {
+                    lines: config.key_offsets.clone(),
+                    dev: config.device_chip.clone(),
+                }
+                .into(),
+            })
+            .unwrap()
+            .request(LineRequestFlags::INPUT, &[0, 0, 0], "peck-keys")
+            .map_err(|_e| DecideError::Component {
+                source: PeckError::GpioFlagReqError {
+                    lines: config.key_offsets.clone(),
+                    flag: "INPUT".to_string(),
                 }
                 .into(),
             })
             .unwrap();
 
-            let key_handles: MultiLineHandle = chip4
-                .get_lines(&config.key_offsets)
-                .map_err(|_e| DecideError::Component {
-                    source: PeckError::GpioLineReqError {
-                        lines: config.key_offsets.clone(),
-                        dev: config.device_chip.clone(),
-                    }
-                    .into(),
-                })
-                .unwrap()
-                .request(LineRequestFlags::INPUT, &[0, 0, 0], "peck-keys")
-                .map_err(|_e| DecideError::Component {
-                    source: PeckError::GpioFlagReqError {
-                        lines: config.key_offsets.clone(),
-                        flag: "INPUT".to_string(),
-                    }
-                    .into(),
-                })
-                .unwrap();
-
+        self.task_handle = Some(tokio::spawn(async move {
             // Reads the keys once, records the state, and publishes it if it changed
             // and a key is down. Returns whether all keys are up.
             let read_keys = || {
@@ -265,10 +268,6 @@ impl Component for FinchboardKeys {
     const PARAMS_TYPE_URL: &'static str = "type.googleapis.com/KeyParams";
 
     fn new(_config: Self::Config, sender: StateSender) -> Self {
-        if !Path::new("/sys/class/i2c-adapter/i2c-1/1-0020").exists() {
-            panic!("{}", PeckError::MissingDevice);
-        };
-
         FinchboardKeys {
             state_sender: sender,
             task_handle: None,
@@ -277,93 +276,99 @@ impl Component for FinchboardKeys {
     }
 
     async fn init(&mut self, config: Self::Config) {
+        // Checked here rather than in new(), so a missing board stops startup
+        // cleanly (#68).
+        if !Path::new("/sys/class/i2c-adapter/i2c-1/1-0020").exists() {
+            panic!("{}", PeckError::MissingDevice);
+        };
         let sender = self.state_sender.clone();
         let last_state = self.last_state.clone();
 
-        self.task_handle = Some(tokio::spawn(async move {
-            let mut int_chip = Chip::new(&config.interrupt_chip)
+        // Open the lines before spawning the task, so a failure stops startup (#68).
+        let mut int_chip = Chip::new(&config.interrupt_chip)
+            .map_err(|_e| DecideError::Component {
+                source: PeckError::GpioChipError {
+                    dev: config.interrupt_chip.clone(),
+                }
+                .into(),
+            })
+            .unwrap();
+        let int_line = int_chip
+            .get_line(config.interrupt_offset.clone())
+            .map_err(|_e| DecideError::Component {
+                source: PeckError::GpioLineReqError {
+                    dev: config.interrupt_chip.clone(),
+                    lines: vec![config.interrupt_offset],
+                }
+                .into(),
+            })
+            .unwrap();
+        let mut interrupt = AsyncLineEventHandle::new(
+            int_line
+                .events(
+                    LineRequestFlags::INPUT,
+                    EventRequestFlags::BOTH_EDGES,
+                    "finchboard interrupt",
+                )
                 .map_err(|_e| DecideError::Component {
-                    source: PeckError::GpioChipError {
-                        dev: config.interrupt_chip.clone(),
-                    }
-                    .into(),
-                })
-                .unwrap();
-            let int_line = int_chip
-                .get_line(config.interrupt_offset.clone())
-                .map_err(|_e| DecideError::Component {
-                    source: PeckError::GpioLineReqError {
-                        dev: config.interrupt_chip.clone(),
+                    source: PeckError::GpioFlagReqError {
                         lines: vec![config.interrupt_offset],
+                        flag: "INPUT".to_string(),
                     }
                     .into(),
                 })
-                .unwrap();
-            let mut interrupt = AsyncLineEventHandle::new(
-                int_line
-                    .events(
-                        LineRequestFlags::INPUT,
-                        EventRequestFlags::BOTH_EDGES,
-                        "finchboard interrupt",
-                    )
-                    .map_err(|_e| DecideError::Component {
-                        source: PeckError::GpioFlagReqError {
-                            lines: vec![config.interrupt_offset],
-                            flag: "INPUT".to_string(),
-                        }
-                        .into(),
-                    })
-                    .unwrap(),
+                .unwrap(),
+        )
+        .map_err(|_e| DecideError::Component {
+            source: PeckError::GpioAsyncLineError {
+                line: config.interrupt_offset,
+            }
+            .into(),
+        })
+        .unwrap();
+
+        let mut dev_chip = Chip::new(&config.device_chip)
+            .map_err(|_e| DecideError::Component {
+                source: PeckError::GpioChipError {
+                    dev: config.device_chip.clone(),
+                }
+                .into(),
+            })
+            .unwrap();
+        // All the beam lines in one request, left then right, so that each
+        // interrupt reads the PCF8575 once and samples both sides together (#55).
+        let beam_offsets: Vec<u32> = config
+            .left_offsets
+            .iter()
+            .chain(&config.right_offsets)
+            .copied()
+            .collect();
+        let n_left = config.left_offsets.len();
+        let beam_handles: MultiLineHandle = dev_chip
+            .get_lines(&beam_offsets)
+            .map_err(|_e| DecideError::Component {
+                source: PeckError::GpioLineReqError {
+                    dev: config.device_chip.clone(),
+                    lines: beam_offsets.clone(),
+                }
+                .into(),
+            })
+            .unwrap()
+            .request(
+                LineRequestFlags::INPUT,
+                &vec![0; beam_offsets.len()],
+                "beam_breaks",
             )
             .map_err(|_e| DecideError::Component {
-                source: PeckError::GpioAsyncLineError {
-                    line: config.interrupt_offset,
+                source: PeckError::GpioFlagReqError {
+                    lines: beam_offsets.clone(),
+                    flag: "INPUT".to_string(),
                 }
                 .into(),
             })
             .unwrap();
 
-            let mut dev_chip = Chip::new(&config.device_chip)
-                .map_err(|_e| DecideError::Component {
-                    source: PeckError::GpioChipError {
-                        dev: config.device_chip.clone(),
-                    }
-                    .into(),
-                })
-                .unwrap();
-            // All the beam lines in one request, left then right, so that each
-            // interrupt reads the PCF8575 once and samples both sides together (#55).
-            let beam_offsets: Vec<u32> = config
-                .left_offsets
-                .iter()
-                .chain(&config.right_offsets)
-                .copied()
-                .collect();
-            let n_left = config.left_offsets.len();
-            let beam_handles: MultiLineHandle = dev_chip
-                .get_lines(&beam_offsets)
-                .map_err(|_e| DecideError::Component {
-                    source: PeckError::GpioLineReqError {
-                        dev: config.device_chip.clone(),
-                        lines: beam_offsets.clone(),
-                    }
-                    .into(),
-                })
-                .unwrap()
-                .request(
-                    LineRequestFlags::INPUT,
-                    &vec![0; beam_offsets.len()],
-                    "beam_breaks",
-                )
-                .map_err(|_e| DecideError::Component {
-                    source: PeckError::GpioFlagReqError {
-                        lines: beam_offsets.clone(),
-                        flag: "INPUT".to_string(),
-                    }
-                    .into(),
-                })
-                .unwrap();
-
+        self.task_handle = Some(tokio::spawn(async move {
             // Reads all the beams once, records the state, and publishes it if it
             // changed. The interrupt line also falls for the PCF8575's other inputs,
             // and for the rangefinder if JP2 is bridged (#50).

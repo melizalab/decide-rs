@@ -38,39 +38,40 @@ impl Component for GpioSwitch {
 
     async fn init(&mut self, config: Self::Config) {
         let sender = self.state_sender.clone();
-        self.task_handle = Some(tokio::spawn(async move {
-            let mut chip = Chip::new(config.chip.clone())
-                .map_err(|_e| DecideError::Component {
-                    source: SwitchError::GpioChipError { dev: config.chip }.into(),
-                })
-                .unwrap();
-            let gpio_interrupt_line = chip
-                .get_line(config.line.clone())
-                .map_err(|_e| DecideError::Component {
-                    source: SwitchError::GpioLineReqError { line: config.line }.into(),
-                })
-                .unwrap();
-            let mut interrupt = AsyncLineEventHandle::new(
-                gpio_interrupt_line
-                    .events(
-                        LineRequestFlags::INPUT,
-                        EventRequestFlags::BOTH_EDGES, // we're interested in capturing FALLING_EDGE
-                        "lever-interrupt", // but oddly setting flags to FALLING_EDGE still
-                    ) // gives us both edges.
-                    .map_err(|_e| DecideError::Component {
-                        source: SwitchError::GpioFlagReqError {
-                            line: config.line,
-                            flag: "INPUT".to_string(),
-                        }
-                        .into(),
-                    })
-                    .unwrap(),
-            )
-            .map_err(|_e: gpio_cdev::Error| DecideError::Component {
-                source: SwitchError::GpioAsyncLineError { line: config.line }.into(),
+        // Open the line before spawning the task, so a failure stops startup (#68).
+        let mut chip = Chip::new(config.chip.clone())
+            .map_err(|_e| DecideError::Component {
+                source: SwitchError::GpioChipError { dev: config.chip }.into(),
             })
             .unwrap();
+        let gpio_interrupt_line = chip
+            .get_line(config.line.clone())
+            .map_err(|_e| DecideError::Component {
+                source: SwitchError::GpioLineReqError { line: config.line }.into(),
+            })
+            .unwrap();
+        let mut interrupt = AsyncLineEventHandle::new(
+            gpio_interrupt_line
+                .events(
+                    LineRequestFlags::INPUT,
+                    EventRequestFlags::BOTH_EDGES, // we're interested in capturing FALLING_EDGE
+                    "lever-interrupt",             // but oddly setting flags to FALLING_EDGE still
+                ) // gives us both edges.
+                .map_err(|_e| DecideError::Component {
+                    source: SwitchError::GpioFlagReqError {
+                        line: config.line,
+                        flag: "INPUT".to_string(),
+                    }
+                    .into(),
+                })
+                .unwrap(),
+        )
+        .map_err(|_e: gpio_cdev::Error| DecideError::Component {
+            source: SwitchError::GpioAsyncLineError { line: config.line }.into(),
+        })
+        .unwrap();
 
+        self.task_handle = Some(tokio::spawn(async move {
             loop {
                 match interrupt.next().await {
                     Some(event) => match event.unwrap().event_type() {
