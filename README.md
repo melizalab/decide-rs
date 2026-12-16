@@ -26,6 +26,13 @@ decide-core --check-config ~/.config/decide/components.yml
 
 The component names are the ones py_crust uses. A test checks that each combination is valid, so the presets can't fall behind the components.
 
+`decide-config` does this for you and keeps an existing file's settings. It proposes the base plus the box's board, shows how that differs from the current `components.yml`, and asks before writing it; the old file is kept as `components.yml.bak-<time>`. Components the presets don't name, such as a lever, are kept, and so are settings like the house light's `fake_dawn`; only the wiring you give changes. What you don't give comes from the current file:
+
+```
+decide-config --board finchboard --interrupt 23 --device-chip /dev/gpiochip4
+decide-config --check        # show the changes only; exit 1 if there are any
+```
+
 `decide-core --config-schema` prints a JSON Schema for components files, generated from each component's configuration type and its doc comments. Editors with a YAML language server (VS Code, Neovim, Helix) use it for completion, help on hover and live errors: save it, e.g. as `components.schema.json`, and put `# yaml-language-server: $schema=components.schema.json` at the top of `components.yml`.
 
 Stop the controller with Ctrl-C or SIGTERM (e.g., `systemctl stop`). It stops accepting requests, shuts down each component, and exits. A second signal exits immediately without waiting for components.

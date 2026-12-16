@@ -89,7 +89,7 @@ jobs:
           name="decide-core-${sha:0:7}-armv7-unknown-linux-gnueabihf"
           echo "ARTIFACT=$name" >> "$GITHUB_ENV"
           # A tarball keeps the executable bit, which artifact zips drop.
-          tar czf "$name.tar.gz" -C "$(dirname "$binary")" decide-core
+          tar czf "$name.tar.gz" -C "$(dirname "$binary")" decide-core decide-config
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ env.ARTIFACT }}
