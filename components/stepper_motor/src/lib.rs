@@ -126,7 +126,19 @@ impl Component for StepperMotor {
         let (shutdown_tx, mut shutdown_rx) = mpsc::channel(1);
         let dt = config.dt;
 
+        // Owns the coil lines, and turns the coils off however the task ends (#75).
+        let stop = StopOnExit {
+            coils: MotorLines {
+                motor1: motor_1_handle,
+                motor3: motor_3_handle,
+            },
+            running: running.clone(),
+            direction: direction.clone(),
+            sender: state_sender.clone(),
+        };
         let motor_handle = tokio::spawn(async move {
+            let stop = stop;
+            let (motor_1_handle, motor_3_handle) = (&stop.coils.motor1, &stop.coils.motor3);
             let mut step = 0;
             // Nothing is sent on the shutdown channel: recv() returns None once
             // shutdown() drops the sender.
@@ -149,8 +161,8 @@ impl Component for StepperMotor {
                     {
                         step = StepperMotor::run_motor(
                             step,
-                            &motor_1_handle,
-                            &motor_3_handle,
+                            motor_1_handle,
+                            motor_3_handle,
                             state.direction,
                         )
                         .await;
@@ -159,7 +171,7 @@ impl Component for StepperMotor {
                             _ = tokio::time::sleep(Duration::from_micros(dt)) => {}
                         }
                     }
-                    StepperMotor::pause_motor(&motor_1_handle, &motor_3_handle);
+                    StepperMotor::pause_motor(motor_1_handle, motor_3_handle);
                     tracing::debug!("stepper motor stopped!");
 
                     let mut switches = false;
@@ -180,14 +192,7 @@ impl Component for StepperMotor {
                     tokio::time::sleep(Duration::from_micros(dt)).await;
                 }
             }
-            StepperMotor::pause_motor(&motor_1_handle, &motor_3_handle);
-            if running.swap(false, Ordering::AcqRel) {
-                let state = proto::SmState {
-                    running: false,
-                    direction: direction.load(Ordering::Acquire),
-                };
-                Self::send_state(&state, &state_sender);
-            }
+            // `stop` turns the coils off and publishes the end of a run as it drops.
             tracing::debug!("stepper motor task stopped");
         });
         self.shutdown = Some((motor_handle, shutdown_tx));
@@ -195,20 +200,27 @@ impl Component for StepperMotor {
     }
 
     fn change_state(&mut self, state: Self::State) -> decide_protocol::Result<()> {
+        let Some(notify) = self.req_sender.clone() else {
+            return Err(DecideError::Component {
+                source: StepperMotorError::SendError.into(),
+            });
+        };
+        // The motor task has failed (#75): say so, rather than report a run that
+        // won't happen.
+        if notify.is_closed() {
+            tracing::error!("stepper motor task has stopped; ignoring the state change");
+            return Err(DecideError::Component {
+                source: StepperMotorError::SendError.into(),
+            });
+        }
         self.direction.store(state.direction, Ordering::Release);
         self.running.store(state.running, Ordering::Release);
 
-        let notify = self.req_sender.clone();
         if state.running {
             tokio::spawn(async move {
-                notify
-                    .unwrap()
-                    .send([state.running, state.direction])
-                    .await
-                    .map_err(|_e| DecideError::Component {
-                        source: StepperMotorError::SendError.into(),
-                    })
-                    .unwrap();
+                if notify.send([state.running, state.direction]).await.is_err() {
+                    tracing::error!("stepper motor task has stopped; the run was not started");
+                }
             });
         }
         Ok(())
@@ -252,6 +264,51 @@ impl Component for StepperMotor {
 }
 
 struct LinesVal([u8; 2]);
+
+/// The motor's coils, as the guard below needs them.
+trait Coils: Send {
+    /// Turns every coil off.
+    fn off(&self) -> Result<(), gpio_cdev::Error>;
+}
+
+/// The two coils' GPIO lines.
+struct MotorLines {
+    motor1: MultiLineHandle,
+    motor3: MultiLineHandle,
+}
+
+impl Coils for MotorLines {
+    fn off(&self) -> Result<(), gpio_cdev::Error> {
+        self.motor1.set_values(&StepperMotor::ALL_OFF.0)?;
+        self.motor3.set_values(&StepperMotor::ALL_OFF.0)
+    }
+}
+
+/// Leaves the motor stopped however the motor task ends: normally at shutdown, by a
+/// panic (a failed GPIO write mid-run, #75), or by `abort()` if it doesn't stop in
+/// time. It turns the coils off, then clears `running` and publishes the end of a
+/// run, so `get_state` doesn't keep reporting one.
+struct StopOnExit<C: Coils> {
+    coils: C,
+    running: Arc<AtomicBool>,
+    direction: Arc<AtomicBool>,
+    sender: StateSender,
+}
+
+impl<C: Coils> Drop for StopOnExit<C> {
+    fn drop(&mut self) {
+        if let Err(e) = self.coils.off() {
+            tracing::error!("stepper motor could not turn its coils off: {e}");
+        }
+        if self.running.swap(false, Ordering::AcqRel) {
+            let state = proto::SmState {
+                running: false,
+                direction: self.direction.load(Ordering::Acquire),
+            };
+            StepperMotor::send_state(&state, &self.sender);
+        }
+    }
+}
 
 impl StepperMotor {
     const PWM_CHANNELS: [&'static str; 2] = ["0", "1"];
@@ -526,6 +583,75 @@ fn wait_until_writable(path: &str, timeout: std::time::Duration) -> std::io::Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Coils that only count how often they were turned off.
+    struct FakeCoils(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl Coils for FakeCoils {
+        fn off(&self) -> Result<(), gpio_cdev::Error> {
+            self.0.fetch_add(1, Ordering::AcqRel);
+            Ok(())
+        }
+    }
+
+    fn guard(
+        running: bool,
+    ) -> (
+        StopOnExit<FakeCoils>,
+        Arc<std::sync::atomic::AtomicUsize>,
+        Arc<AtomicBool>,
+        tokio::sync::mpsc::UnboundedReceiver<decide_protocol::StateUpdate>,
+    ) {
+        let offs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let running = Arc::new(AtomicBool::new(running));
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let stop = StopOnExit {
+            coils: FakeCoils(offs.clone()),
+            running: running.clone(),
+            direction: Arc::new(AtomicBool::new(true)),
+            sender: StateSender::new("stepper-motor".into(), tx),
+        };
+        (stop, offs, running, rx)
+    }
+
+    // The case in #75: a GPIO write fails mid-run and the task panics.
+    #[tokio::test]
+    async fn a_task_that_panics_mid_run_leaves_the_motor_stopped() {
+        let (stop, offs, running, mut rx) = guard(true);
+        let task = tokio::spawn(async move {
+            let _stop = stop;
+            tokio::task::yield_now().await;
+            panic!("could not set the coil lines");
+        });
+        assert!(task.await.unwrap_err().is_panic());
+        assert_eq!(offs.load(Ordering::Acquire), 1);
+        assert!(!running.load(Ordering::Acquire));
+        let update = rx.try_recv().expect("the end of the run is published");
+        let state = <proto::SmState as prost::Message>::decode(&update.state.value[..]).unwrap();
+        assert!(!state.running && state.direction);
+    }
+
+    // Shutdown's abort, if the task doesn't stop in time, also turns the coils off.
+    #[tokio::test]
+    async fn an_aborted_task_leaves_the_motor_stopped() {
+        let (stop, offs, _running, _rx) = guard(true);
+        let task = tokio::spawn(async move {
+            let _stop = stop;
+            std::future::pending::<()>().await;
+        });
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert_eq!(offs.load(Ordering::Acquire), 1);
+    }
+
+    // A task that ends between runs turns the coils off but publishes nothing.
+    #[test]
+    fn stopping_between_runs_publishes_nothing() {
+        let (stop, offs, _running, mut rx) = guard(false);
+        drop(stop);
+        assert_eq!(offs.load(Ordering::Acquire), 1);
+        assert!(rx.try_recv().is_err());
+    }
 
     #[test]
     fn steps_wrap_both_ways() {
