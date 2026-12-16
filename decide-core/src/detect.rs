@@ -92,8 +92,9 @@ pub fn detect(
         );
     }
     let mut found = Detected::default();
-    // whether the box has a board: None if that can't be told
-    let has_board = if board == Some(None) {
+    // whether the box has a finchboard, which has its own rangefinder; otherwise a
+    // bare one is looked for. None if that can't be told.
+    let has_finchboard = if board == Some(None) {
         if let Some(address) = expander_present() {
             prompt.say(&format!(
                 "note: a PCF8575 is at 0x{:02x} on i2c-{}, but --board none leaves the board out",
@@ -114,7 +115,7 @@ pub fn detect(
                 let (identified, line) = find_board(prompt, &chip, board, interrupt)?;
                 found.board = Some(Some(identified));
                 found.interrupt_offset = line;
-                Some(true)
+                Some(identified == Board::Finchboard)
             }
             Expander::Absent => {
                 prompt.say(&format!("no board: no PCF8575 on i2c-{}", CAPE_BUS));
@@ -124,9 +125,23 @@ pub fn detect(
             Expander::Unknown => None,
         }
     };
-    match (has_board, rangefinder) {
-        // a board brings its own rangefinder, or none
-        (Some(true), _) => found.rangefinder = Some(None),
+    match (has_finchboard, rangefinder) {
+        (Some(true), _) => {
+            found.rangefinder = Some(None);
+            // The finchboard's own VL53L4CD is at 0x29 on the cape's bus; any other
+            // sensor is left to the user.
+            let own = format!("/dev/i2c-{}", CAPE_BUS);
+            for (kind, bus) in all_rangefinders() {
+                if !(kind == Rangefinder::Vl53l4cd && bus == own) {
+                    prompt.say(&format!(
+                        "note: a {} answers at 0x{:02x} on {}; decide-config configures only the finchboard's own rangefinder, so add it by hand under another name",
+                        rangefinder_name(kind),
+                        rangefinder_address(kind),
+                        bus
+                    ));
+                }
+            }
+        }
         (Some(false), None) => {
             let scan = scan_rangefinders();
             match &scan.found {
@@ -487,6 +502,20 @@ struct Scan {
     found: Option<(Rangefinder, String)>,
     /// whether either bus could be read at all
     readable: bool,
+}
+
+/// Every rangefinder that answers on i2c-1 and i2c-2.
+fn all_rangefinders() -> Vec<(Rangefinder, String)> {
+    let mut found = Vec::new();
+    for bus in [1, 2] {
+        let path = format!("/dev/i2c-{}", bus);
+        for kind in [Rangefinder::Vl53l4cd, Rangefinder::Vcnl4040] {
+            if answers(&path, rangefinder_address(kind)) == Some(true) {
+                found.push((kind, path.clone()));
+            }
+        }
+    }
+    found
 }
 
 fn scan_rangefinders() -> Scan {

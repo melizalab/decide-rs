@@ -151,8 +151,8 @@ fn run(args: Args) -> anyhow::Result<i32> {
     if args.device_chip.is_some() {
         hardware.device_chip = args.device_chip;
     }
-    if hardware.board.is_some() && hardware.rangefinder.is_some() {
-        eprintln!("note: --rangefinder is ignored with a board; a finchboard has its own");
+    if hardware.board == Some(Board::Finchboard) && rangefinder.flatten().is_some() {
+        eprintln!("note: --rangefinder is ignored with a finchboard, which has its own");
     }
 
     let proposal = propose(&hardware, &current);

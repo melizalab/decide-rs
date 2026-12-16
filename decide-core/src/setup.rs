@@ -1,7 +1,8 @@
 //! Builds a box's components file from the presets and what is known about the box's
 //! hardware (#67), for `decide-config`.
 //!
-//! The proposal is the base preset plus the board's preset, or a bare rangefinder's,
+//! The proposal is the base preset plus the board's preset and a bare rangefinder's
+//! (a finchboard has its own rangefinder, so it takes none),
 //! merged with the current file:
 //! - a component the presets name (`peck-keys`, `leds-left`, ...) that the current
 //!   file already has with the same driver keeps its configuration, so local tuning
@@ -24,7 +25,7 @@ pub enum Board {
     Finchboard,
 }
 
-/// A rangefinder on its own, without a board.
+/// A rangefinder on its own, not the finchboard's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Rangefinder {
     Vl53l4cd,
@@ -40,7 +41,8 @@ pub struct Hardware {
     pub interrupt_offset: Option<u32>,
     /// The board's PCF8575 expander, e.g. /dev/gpiochip4.
     pub device_chip: Option<String>,
-    /// A bare rangefinder; ignored with a board, which brings its own or none.
+    /// A bare rangefinder, on its own or beside a peckboard; ignored with a
+    /// finchboard, which has its own.
     pub rangefinder: Option<Rangefinder>,
     /// The bare rangefinder's I²C bus, e.g. /dev/i2c-1.
     pub i2c_bus: Option<String>,
@@ -62,8 +64,9 @@ impl Hardware {
             _ => None,
         };
         let rangefinder = match (board, driver_of("tof-sensor")) {
-            (None, Some("TofSensor")) => Some(Rangefinder::Vl53l4cd),
-            (None, Some("Prox4040Sensor")) => Some(Rangefinder::Vcnl4040),
+            (Some(Board::Finchboard), _) => None,
+            (_, Some("TofSensor")) => Some(Rangefinder::Vl53l4cd),
+            (_, Some("Prox4040Sensor")) => Some(Rangefinder::Vcnl4040),
             _ => None,
         };
         // A file without sound playback describes a box without a sound card; an
@@ -187,14 +190,20 @@ impl Proposal {
 /// there is no file yet).
 pub fn propose(hardware: &Hardware, current: &Mapping) -> Proposal {
     let mut presets: Vec<&Preset> = vec![&BASE];
-    let board_preset = match (hardware.board, hardware.rangefinder) {
-        (Some(Board::Peckboard), _) => Some("peckboard"),
-        (Some(Board::Finchboard), _) => Some("finchboard"),
-        (None, Some(Rangefinder::Vl53l4cd)) => Some("vl53l4cd"),
-        (None, Some(Rangefinder::Vcnl4040)) => Some("vcnl4040"),
-        (None, None) => None,
+    let board_preset = match hardware.board {
+        Some(Board::Peckboard) => Some("peckboard"),
+        Some(Board::Finchboard) => Some("finchboard"),
+        None => None,
     };
-    presets.extend(BOARDS.iter().filter(|p| Some(p.name) == board_preset));
+    let rangefinder_preset = match (hardware.board, hardware.rangefinder) {
+        (Some(Board::Finchboard), _) => None,
+        (_, Some(Rangefinder::Vl53l4cd)) => Some("vl53l4cd"),
+        (_, Some(Rangefinder::Vcnl4040)) => Some("vcnl4040"),
+        (_, None) => None,
+    };
+    for name in [board_preset, rangefinder_preset].iter().flatten() {
+        presets.extend(BOARDS.iter().filter(|p| p.name == *name));
+    }
 
     let mut components = Mapping::new();
     for preset in presets {
@@ -245,7 +254,7 @@ fn apply_hardware(entry: &mut Value, hardware: &Hardware) {
                 set("device_chip", Value::from(chip.as_str()));
             }
         }
-        "TofSensor" | "Prox4040Sensor" if hardware.board.is_none() => {
+        "TofSensor" | "Prox4040Sensor" if hardware.board != Some(Board::Finchboard) => {
             if let Some(bus) = &hardware.i2c_bus {
                 set("i2c_bus", Value::from(bus.as_str()));
             }
@@ -473,6 +482,11 @@ mod tests {
                 rangefinder: Some(Rangefinder::Vcnl4040),
                 ..Hardware::default()
             },
+            Hardware {
+                board: Some(Board::Peckboard),
+                rangefinder: Some(Rangefinder::Vcnl4040),
+                ..finchboard_on(23)
+            },
             Hardware::default(),
         ] {
             let current = propose(&hardware, &Mapping::new()).components;
@@ -508,6 +522,31 @@ mod tests {
                 wiring: vec![],
             }]
         );
+    }
+
+    #[test]
+    fn a_peckboard_can_have_a_bare_rangefinder_but_a_finchboard_cannot() {
+        let peckboard = Hardware {
+            board: Some(Board::Peckboard),
+            rangefinder: Some(Rangefinder::Vcnl4040),
+            i2c_bus: Some("/dev/i2c-2".into()),
+            ..finchboard_on(24)
+        };
+        let proposal = propose(&peckboard, &Mapping::new());
+        valid(&proposal);
+        let c = &proposal.components;
+        assert_eq!(c["peck-keys"]["driver"], "PeckboardKeys");
+        assert_eq!(c["tof-sensor"]["driver"], "Prox4040Sensor");
+        assert_eq!(c["tof-sensor"]["config"]["i2c_bus"], "/dev/i2c-2");
+        let finchboard = Hardware {
+            board: Some(Board::Finchboard),
+            ..peckboard
+        };
+        let proposal = propose(&finchboard, &Mapping::new());
+        valid(&proposal);
+        let tof = &proposal.components["tof-sensor"];
+        assert_eq!(tof["driver"], "TofSensor");
+        assert_eq!(tof["config"]["i2c_bus"], "/dev/i2c-1");
     }
 
     #[test]
