@@ -410,7 +410,7 @@ pub enum PlaybackError {
     HardwareSetupError { tag: String },
     #[error("error trying to set up {tag:?} for playback software. Try rebooting beaglebone.")]
     SoftwareSetupError { tag: String },
-    #[error("stimulus id {name:?} does not exist in queue hashmap. Check stimulus directory.")]
+    #[error("no stimulus {name:?} is loaded; check the stimulus list and directory")]
     StimulusMissing { name: String },
     #[error("error trying to {tag:?} playback. Try restarting decide-core or rebooting.")]
     PlaybackError { tag: String },

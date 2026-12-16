@@ -192,12 +192,13 @@ impl Component for AlsaPlayback {
                         .into(),
                     })
                     .unwrap();
-                let data = stim_queue
-                    .get(&*stim_name)
-                    .ok_or(DecideError::Component {
-                        source: PlaybackError::StimulusMissing { name: stim.clone() }.into(),
-                    })
-                    .unwrap();
+                // change_state checks the name, so this shouldn't happen; if it does,
+                // skip the stimulus rather than stop the thread (#76).
+                let Some(data) = stim_queue.get(&*stim_name) else {
+                    tracing::error!("sound-alsa has no stimulus {:?}; not playing it", stim);
+                    playback.store(0, Ordering::Release);
+                    continue 'stim;
+                };
 
                 let frame_count = data.1.clone();
                 frames.store(frame_count.clone(), Ordering::Release);
@@ -281,6 +282,19 @@ impl Component for AlsaPlayback {
                         )
                     }
                     0 => {
+                        // An unknown stimulus would stop the playback thread (#76).
+                        if !self.has_stimulus(&state.audio_id)? {
+                            tracing::error!(
+                                "sound-alsa has no stimulus {:?}; check the stimulus list and directory",
+                                state.audio_id
+                            );
+                            return Err(DecideError::Component {
+                                source: PlaybackError::StimulusMissing {
+                                    name: state.audio_id,
+                                }
+                                .into(),
+                            });
+                        }
                         let mut audio_id =
                             self.audio_id.lock().map_err(|_e| DecideError::Component {
                                 source: PlaybackError::PlaybackMemoryError {
@@ -457,10 +471,75 @@ impl Component for AlsaPlayback {
 }
 
 impl AlsaPlayback {
+    /// Whether `name` is one of the loaded stimuli.
+    fn has_stimulus(&self, name: &str) -> decide_protocol::Result<bool> {
+        let queue = self
+            .playback_queue
+            .lock()
+            .map_err(|_e| DecideError::Component {
+                source: PlaybackError::PlaybackMemoryError {
+                    tag: "stimulus queue lock".to_string(),
+                }
+                .into(),
+            })?;
+        Ok(queue.contains_key(std::ffi::OsStr::new(name)))
+    }
+
     const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
     const CLOSE_DELAY: Duration = Duration::from_millis(20);
 }
 
 pub mod proto {
     include!(concat!(env!("OUT_DIR"), "/_.rs"));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn playback() -> AlsaPlayback {
+        let config = tasklets::Config {
+            audio_device: "plughw:1".into(),
+            card: "hw:1".into(),
+            volume: 50,
+            sample_rate: 44100,
+            channels: 1,
+        };
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let playback = AlsaPlayback::new(config, StateSender::new("sound".into(), tx));
+        playback
+            .playback_queue
+            .lock()
+            .unwrap()
+            .insert(OsString::from("song_1"), (vec![0; 4], 4));
+        playback
+    }
+
+    // A name that isn't loaded used to stop the playback thread for good (#76).
+    #[test]
+    fn an_unknown_stimulus_is_refused() {
+        let mut playback = playback();
+        let state = proto::SaState {
+            audio_id: "song_2".into(),
+            playback: true,
+            frame_count: 0,
+        };
+        let error = playback.change_state(state).unwrap_err().to_string();
+        assert!(error.contains("song_2"), "{error}");
+        assert_eq!(playback.playback.load(Ordering::Acquire), 0);
+        assert_eq!(*playback.audio_id.lock().unwrap(), "None");
+    }
+
+    #[test]
+    fn a_loaded_stimulus_starts_playback() {
+        let mut playback = playback();
+        let state = proto::SaState {
+            audio_id: "song_1".into(),
+            playback: true,
+            frame_count: 0,
+        };
+        playback.change_state(state).unwrap();
+        assert_eq!(playback.playback.load(Ordering::Acquire), 1);
+        assert_eq!(*playback.audio_id.lock().unwrap(), "song_1");
+    }
 }

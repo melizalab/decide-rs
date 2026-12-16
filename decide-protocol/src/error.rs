@@ -12,7 +12,7 @@ pub enum DecideError {
         #[from]
         source: ClientError,
     },
-    #[error("error in component")]
+    #[error("error in component: {source}")]
     Component {
         #[from]
         source: anyhow::Error,
