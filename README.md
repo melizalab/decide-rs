@@ -26,6 +26,17 @@ decide-core --check-config ~/.config/decide/components.yml
 
 The component names are the ones py_crust uses. A test checks that each combination is valid, so the presets can't fall behind the components.
 
+`decide-config` does this for you and keeps an existing file's settings. Stop `decide-core` first, then run it on the box. It finds the hardware: the board's PCF8575 expander and its gpiochip, which board it is (a revised finchboard by its JP3/JP4 straps, a peckboard by its IR emitters, otherwise it asks), which cape connector it's on (a peckboard's is found by itself; for a finchboard it asks you to break a beam), a bare VL53L4CD or VCNL4040, and the sound card. It then proposes the base plus the box's board with that wiring, shows how that differs from the current `components.yml`, and asks before writing it; the old file is kept as `components.yml.bak-<time>`. Components the presets don't name, such as a lever, are kept, and so are settings like the house light's `fake_dawn`; only the wiring changes. Options override what it finds, and what neither finds comes from the current file:
+
+```
+decide-config                # detect, show the changes, ask, write
+decide-config --check        # show the changes only; exit 1 if there are any
+decide-config --board finchboard --interrupt 23    # skip detecting these
+decide-config --no-detect --device-chip /dev/gpiochip4
+```
+
+If the expander isn't registered with the kernel, `decide-config` prints the command to register it, and offers to run it when run as root.
+
 `decide-core --config-schema` prints a JSON Schema for components files, generated from each component's configuration type and its doc comments. Editors with a YAML language server (VS Code, Neovim, Helix) use it for completion, help on hover and live errors: save it, e.g. as `components.schema.json`, and put `# yaml-language-server: $schema=components.schema.json` at the top of `components.yml`.
 
 Stop the controller with Ctrl-C or SIGTERM (e.g., `systemctl stop`). It stops accepting requests, shuts down each component, and exits. A second signal exits immediately without waiting for components.
