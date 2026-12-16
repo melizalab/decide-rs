@@ -1997,6 +1997,7 @@ dependencies = [
  "atomic-wait",
  "decide-protocol",
  "futures",
+ "gpio-cdev",
  "i2cdev",
  "linux-embedded-hal-async",
  "prost",

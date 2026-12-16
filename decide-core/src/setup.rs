@@ -158,7 +158,13 @@ fn with_wiring(wiring: &[String]) -> String {
 
 /// The configuration keys that depend on how the box is wired, shown with a
 /// component that is added or replaced.
-const WIRING: &[&str] = &["interrupt_offset", "device_chip", "gpio_chip", "i2c_bus"];
+const WIRING: &[&str] = &[
+    "interrupt_offset",
+    "device_chip",
+    "gpio_chip",
+    "i2c_bus",
+    "xshut",
+];
 
 /// The wiring in a component's configuration, as `key value`.
 fn wiring(entry: &Value) -> Vec<String> {
@@ -212,7 +218,9 @@ pub fn propose(hardware: &Hardware, current: &Mapping) -> Proposal {
                 continue;
             }
             let mut entry = match current.get(&name) {
-                Some(old) if driver(old) == driver(&preset_entry) => old.clone(),
+                Some(old) if driver(old) == driver(&preset_entry) => {
+                    with_preset_wiring(old, &preset_entry)
+                }
                 _ => preset_entry,
             };
             apply_hardware(&mut entry, hardware);
@@ -236,6 +244,32 @@ pub fn propose(hardware: &Hardware, current: &Mapping) -> Proposal {
     }
 }
 
+/// An existing entry with the preset's wiring keys: one the preset has and the
+/// entry lacks is added, such as a finchboard rangefinder's `xshut` in a file
+/// written before it existed (#71), and one the preset lacks is removed, such as
+/// that `xshut` once the sensor is a bare breakout. Values the entry already has
+/// are kept, for `apply_hardware` to update.
+fn with_preset_wiring(old: &Value, preset_entry: &Value) -> Value {
+    let mut entry = old.clone();
+    if let (Some(config), Some(preset)) = (
+        entry.get_mut("config").and_then(Value::as_mapping_mut),
+        self::config(preset_entry),
+    ) {
+        for key in WIRING {
+            match (config.contains_key(*key), preset.get(*key)) {
+                (false, Some(value)) => {
+                    config.insert(Value::from(*key), value.clone());
+                }
+                (true, None) => {
+                    config.remove(*key);
+                }
+                _ => {}
+            }
+        }
+    }
+    entry
+}
+
 /// Writes what was found into a board component's configuration.
 fn apply_hardware(entry: &mut Value, hardware: &Hardware) {
     let driver = driver(entry).to_string();
@@ -252,6 +286,15 @@ fn apply_hardware(entry: &mut Value, hardware: &Hardware) {
             }
             if let Some(chip) = &hardware.device_chip {
                 set("device_chip", Value::from(chip.as_str()));
+            }
+        }
+        "TofSensor" if hardware.board == Some(Board::Finchboard) => {
+            // the board's own sensor, whose XSHUT is on the expander
+            if let (Some(chip), Some(xshut)) = (
+                &hardware.device_chip,
+                config.get_mut("xshut").and_then(Value::as_mapping_mut),
+            ) {
+                xshut.insert(Value::from("chip"), Value::from(chip.as_str()));
             }
         }
         "TofSensor" | "Prox4040Sensor" if hardware.board != Some(Board::Finchboard) => {
@@ -351,6 +394,13 @@ fn show(value: &Value) -> String {
             let items: Vec<String> = items.iter().map(show).collect();
             format!("[{}]", items.join(", "))
         }
+        Value::Mapping(fields) => {
+            let fields: Vec<String> = fields
+                .iter()
+                .map(|(k, v)| format!("{}: {}", show(k), show(v)))
+                .collect();
+            format!("{{{}}}", fields.join(", "))
+        }
         Value::String(s) => s.clone(),
         other => serde_yaml::to_string(other)
             .map(|s| s.trim().to_string())
@@ -418,6 +468,54 @@ mod tests {
         );
     }
 
+    // A finchboard file written before #71 gains the rangefinder's XSHUT line, on
+    // the expander's chip, and keeps a sensor that was turned off.
+    #[test]
+    fn a_finchboard_rangefinder_gets_its_xshut_line() {
+        let proposal = propose(&finchboard_on(25), &Mapping::new());
+        valid(&proposal);
+        let xshut = &proposal.components["tof-sensor"]["config"]["xshut"];
+        assert_eq!(xshut["chip"], "/dev/gpiochip5");
+        assert_eq!(xshut["line"], 2);
+
+        let mut current = proposal.components;
+        let tof = current["tof-sensor"]["config"].as_mapping_mut().unwrap();
+        tof.remove("xshut");
+        tof.insert("enabled".into(), false.into());
+        let proposal = propose(&finchboard_on(25), &current);
+        valid(&proposal);
+        let tof = &proposal.components["tof-sensor"]["config"];
+        assert_eq!(tof["xshut"]["chip"], "/dev/gpiochip5");
+        assert_eq!(tof["enabled"], false);
+        assert_eq!(
+            proposal
+                .changes
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            vec!["~ tof-sensor: xshut (none) -> {chip: /dev/gpiochip5, line: 2}"]
+        );
+    }
+
+    // The finchboard's sensor moved to a bare breakout: the same driver, so the
+    // entry and its tuning are kept, but not the board's XSHUT line.
+    #[test]
+    fn a_bare_rangefinder_loses_the_finchboards_xshut_line() {
+        let mut current = propose(&finchboard_on(25), &Mapping::new()).components;
+        current["tof-sensor"]["config"]["max_range"] = Value::from(150);
+        let bare = Hardware {
+            rangefinder: Some(Rangefinder::Vl53l4cd),
+            i2c_bus: Some("/dev/i2c-2".into()),
+            ..Hardware::default()
+        };
+        let proposal = propose(&bare, &current);
+        valid(&proposal);
+        let tof = &proposal.components["tof-sensor"]["config"];
+        assert!(tof.get("xshut").is_none());
+        assert_eq!(tof["max_range"], 150);
+        assert_eq!(tof["i2c_bus"], "/dev/i2c-2");
+    }
+
     #[test]
     fn nothing_changes_when_the_file_matches() {
         let current = propose(&finchboard_on(23), &Mapping::new()).components;
@@ -461,7 +559,7 @@ mod tests {
             changes
         );
         assert!(
-            changes.contains(&"+ tof-sensor (TofSensor); i2c_bus /dev/i2c-1".into()),
+            changes.contains(&"+ tof-sensor (TofSensor); i2c_bus /dev/i2c-1, xshut {chip: /dev/gpiochip5, line: 2}".into()),
             "{:?}",
             changes
         );
