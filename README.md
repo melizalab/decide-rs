@@ -15,6 +15,19 @@ The source for the controller is organized into several modular crates so that i
 Since this workspace only contains a single binary crate, `decide-core`, you can use `cargo build` and `cargo run` as normal. If you want to set feature flags (e.g. `dummy-mode`, see [decide-core/src/lib.rs] for details), you can pass them from the command line, like
 `cargo run --features dummy-mode`.
 
+The controller reads its components from `~/.config/decide/components.yml` and refuses to start if any component's configuration is invalid or its hardware can't be set up. To check a components file without starting the controller or touching any hardware, run `decide-core --check-config <file>`. It reports each component with an unknown driver or an invalid configuration, and exits with status 0 if the file is valid and 1 if not. It also warns about likely mistakes the controller ignores: a component name used twice, of which only the last is used, and keys a driver doesn't have.
+
+`decide-core/presets/` (`presets/` in a release) has starting configurations: `base.yml` for the components every box has (house light, stepper motor and sound), and one file per board (`finchboard.yml`, `peckboard.yml`, and a bare `vl53l4cd.yml` or `vcnl4040.yml`). Combine the base with the box's board, then adjust the wiring, in particular the peck keys' `interrupt_offset`, which depends on the cape connector (line 22 to 25 on `gpiochip2`):
+
+```
+cat presets/base.yml presets/finchboard.yml > ~/.config/decide/components.yml
+decide-core --check-config ~/.config/decide/components.yml
+```
+
+The component names are the ones py_crust uses. A test checks that each combination is valid, so the presets can't fall behind the components.
+
+`decide-core --config-schema` prints a JSON Schema for components files, generated from each component's configuration type and its doc comments. Editors with a YAML language server (VS Code, Neovim, Helix) use it for completion, help on hover and live errors: save it, e.g. as `components.schema.json`, and put `# yaml-language-server: $schema=components.schema.json` at the top of `components.yml`.
+
 Stop the controller with Ctrl-C or SIGTERM (e.g., `systemctl stop`). It stops accepting requests, shuts down each component, and exits. A second signal exits immediately without waiting for components.
 
 To advertise the controller on the local network, start it with `--ssdp`. It then announces itself with SSDP every 30 seconds and answers discovery requests, so monitors such as `birbsitter` can track it. It uses the first non-loopback interface; choose another with `--ssdp-interface <name>`. When the controller stops cleanly, it sends `ssdp:byebye`. When it fails, it sends nothing, so its advertisement expires and monitors can report the failure.

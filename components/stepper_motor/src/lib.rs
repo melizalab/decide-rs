@@ -4,6 +4,7 @@ use futures::stream::StreamExt;
 use gpio_cdev::{
     AsyncLineEventHandle, Chip, EventRequestFlags, EventType, LineRequestFlags, MultiLineHandle,
 };
+use schemars::JsonSchema;
 use serde::Deserialize;
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
@@ -463,14 +464,24 @@ pub mod proto {
     include!(concat!(env!("OUT_DIR"), "/_.rs"));
 }
 
-#[derive(Deserialize)]
+/// Configuration for the feeder's stepper motor (`StepperMotor`): two coils, each
+/// on a PWM channel with two GPIO direction lines, and two switches that run the
+/// motor by hand.
+#[derive(Deserialize, JsonSchema)]
+#[schemars(rename = "StepperMotorConfig")]
 pub struct Config {
-    chip1: String,            //"/dev/gpiochip1"
-    chip3: String,            //"/dev/gpiochip3"
-    switch_offsets: [u32; 2], //14,15
-    motor1_offsets: [u32; 2], //13, 12
-    motor3_offsets: [u32; 2], //19,21
-    dt: u64,                  //2000
+    /// The GPIO chip of the first coil's lines and the switches, e.g. /dev/gpiochip1.
+    chip1: String,
+    /// The GPIO chip of the second coil's lines, e.g. /dev/gpiochip3.
+    chip3: String,
+    /// The offsets of the two switches' lines on `chip1`, e.g. [14, 15].
+    switch_offsets: [u32; 2],
+    /// The offsets of the first coil's lines on `chip1`, e.g. [13, 12].
+    motor1_offsets: [u32; 2],
+    /// The offsets of the second coil's lines on `chip3`, e.g. [19, 21].
+    motor3_offsets: [u32; 2],
+    /// The time between half steps in µs, e.g. 2000.
+    dt: u64,
 }
 
 #[derive(Error, Debug)]

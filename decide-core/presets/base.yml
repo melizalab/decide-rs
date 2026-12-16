@@ -1,0 +1,31 @@
+# Base preset: the components every box has, the house light, the feeder's stepper
+# motor and sound playback. Add one board preset; for example
+#   cat base.yml finchboard.yml > ~/.config/decide/components.yml
+# Component names are the ones py_crust uses; change them only with py_crust.
+house-light:
+  driver: HouseLight
+  config:
+    device_path: /sys/class/pwm/pwmchip2/pwm1/duty_cycle
+    period: 500000
+    lat: 38.03
+    lon: -78.51
+    fake_dawn: 3
+    fake_dusk: 19
+    max_brightness: 255
+stepper-motor:
+  driver: StepperMotor
+  config:
+    chip1: /dev/gpiochip1
+    chip3: /dev/gpiochip3
+    switch_offsets: [14, 15]
+    motor1_offsets: [13, 12]
+    motor3_offsets: [19, 21]
+    dt: 2000
+audio-playback:
+  driver: AlsaPlayback
+  config:
+    audio_device: plughw:1
+    card: hw:1
+    volume: 100
+    sample_rate: 44100
+    channels: 1

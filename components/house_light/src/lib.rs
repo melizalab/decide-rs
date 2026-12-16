@@ -4,6 +4,7 @@ use decide_protocol::{
     error::{ClientError, DecideError},
     Component, StateSender,
 };
+use schemars::JsonSchema;
 use serde::Deserialize;
 use std::fs;
 use std::path::PathBuf;
@@ -324,15 +325,28 @@ fn wait_until_writable(path: &str, timeout: std::time::Duration) -> std::io::Res
     }
 }
 
-#[derive(Deserialize)]
+/// Configuration for the house light (`HouseLight`), a PWM channel whose brightness
+/// follows the altitude of the sun, either the real sun at `lat` and `lon` or a fake
+/// sun that rises at `fake_dawn` and sets at `fake_dusk`.
+#[derive(Deserialize, JsonSchema)]
+#[schemars(rename = "HouseLightConfig")]
 pub struct Config {
-    device_path: String, // /sys/class/pwm/pwmchip2/pwm1/duty_cycle
+    /// The PWM channel's duty-cycle file. The house light always sets up pwmchip2's
+    /// channel 1, so this is /sys/class/pwm/pwmchip2/pwm1/duty_cycle.
+    device_path: String,
+    /// The PWM period in ns, e.g. 1000000; the brightness sets the duty cycle as a
+    /// fraction of it.
     period: f64,
+    /// When the fake sun rises, in hours of the day, e.g. 7 or 7.5 for 07:30.
     fake_dawn: f64,
+    /// When the fake sun sets, in hours of the day, e.g. 19.
     fake_dusk: f64,
+    /// The latitude for the real sun, in degrees.
     lat: f64,
+    /// The longitude for the real sun, in degrees.
     lon: f64,
-    max_brightness: u8, //255
+    /// The brightness when the sun is overhead, 0-255.
+    max_brightness: u8,
 }
 
 #[derive(Error, Debug)]

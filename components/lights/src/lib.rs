@@ -1,5 +1,6 @@
 use async_trait::async_trait;
 use decide_protocol::{error::DecideError, Component, StateSender};
+use schemars::JsonSchema;
 use serde::Deserialize;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -18,8 +19,10 @@ pub mod proto {
 }
 
 #[allow(dead_code)]
-#[derive(Deserialize, Debug)]
+/// Configuration for `Lights`, an example component with no hardware.
+#[derive(Deserialize, Debug, JsonSchema)]
 pub struct LightsConfig {
+    /// A pin number; unused.
     pin: u8,
 }
 

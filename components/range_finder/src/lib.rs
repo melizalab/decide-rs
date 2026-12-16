@@ -1,3 +1,4 @@
+use schemars::JsonSchema;
 use serde::Deserialize;
 use thiserror::Error;
 
@@ -499,14 +500,19 @@ pub mod proto {
 }
 
 /// Configuration for the VL53L4CD (`TofSensor`).
-#[derive(Deserialize)]
+#[derive(Deserialize, JsonSchema)]
 pub struct TofConfig {
-    i2c_bus: String, // "/dev/i2c-2"
+    /// The I²C bus the sensor is on, e.g. /dev/i2c-2.
+    i2c_bus: String,
     /// The ranging timing budget in ms, clamped to 10-200.
     budget: u32,
     /// The inter-measurement period in ms; 0 ranges continuously.
     interval: u32,
+    /// The beam counts as blocked while the moving average of the distance, in mm,
+    /// is strictly between `min_range` and `max_range`, and as clear once it is
+    /// outside them.
     min_range: u16,
+    /// The upper limit for the distance, in mm; see `min_range`.
     max_range: u16,
     /// Whether the sensor starts polling when the controller starts (#52). Clients
     /// turn polling on and off with a state change. Defaults to true, which
@@ -516,17 +522,24 @@ pub struct TofConfig {
 }
 
 /// Configuration for the VCNL4040 (`Prox4040Sensor`).
-#[derive(Deserialize)]
+#[derive(Deserialize, JsonSchema)]
 pub struct Prox4040Config {
+    /// The I²C bus the sensor is on, e.g. /dev/i2c-1.
     i2c_bus: String,
+    /// As for the VL53L4CD, the beam counts as blocked while the moving average is
+    /// strictly between `min_range` and `max_range`, but in the sensor's proximity
+    /// counts, which rise as an object comes closer.
     min_range: u16,
+    /// The upper limit, in proximity counts; see `min_range`.
     max_range: u16,
-    /// As for `TofConfig`.
+    /// Whether the sensor starts polling when the controller starts. Clients turn
+    /// polling on and off with a state change. Defaults to true.
     #[serde(default = "polling_default")]
     polling: bool,
     /// Accepted but unused: before #47 the VCNL4040 shared the VL53L4CD's
-    /// configuration, which required these, so existing configurations have them.
+    /// configuration, which required it, so existing configurations have it.
     budget: Option<u32>,
+    /// Accepted but unused, like `budget`.
     interval: Option<u32>,
 }
 

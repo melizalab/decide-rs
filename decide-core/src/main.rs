@@ -1,6 +1,7 @@
 use anyhow::Context;
 use argh::{self, FromArgs};
 use decide_core::{run, run::CancellationToken, ssdp, ComponentCollection};
+use std::path::{Path, PathBuf};
 use time::macros::format_description;
 use tokio::signal::unix::{signal, Signal, SignalKind};
 use tracing::{error, info, warn};
@@ -22,6 +23,14 @@ struct CliArgs {
     /// non-loopback interface)
     #[argh(option)]
     ssdp_interface: Option<String>,
+    /// check a components file (the usual one is ~/.config/decide/components.yml)
+    /// without touching any hardware, then exit: 0 if it is valid, 1 if not
+    #[argh(option)]
+    check_config: Option<PathBuf>,
+    /// print the JSON Schema for components files, for editors and other tools,
+    /// then exit
+    #[argh(switch)]
+    config_schema: bool,
 }
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 10)]
@@ -31,6 +40,16 @@ async fn main() -> anyhow::Result<()> {
         clap_vergen::print!((clap_vergen::Version { json: true }));
         std::process::exit(0)
     };
+    if args.config_schema {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&decide_core::components_schema())?
+        );
+        std::process::exit(0);
+    }
+    if let Some(path) = args.check_config {
+        std::process::exit(check_config(&path));
+    }
 
     let timer_fmt = format_description!(
         version = 3,
@@ -79,6 +98,34 @@ async fn main() -> anyhow::Result<()> {
         }
     }
     result
+}
+
+/// Prints what's wrong with the components file at `path`, if anything, and
+/// returns the exit status.
+fn check_config(path: &Path) -> i32 {
+    let report = std::fs::File::open(path)
+        .with_context(|| format!("could not open {}", path.display()))
+        .and_then(decide_core::check_config);
+    match report {
+        Ok(report) => {
+            for warning in &report.warnings {
+                println!("{}: warning: {}", path.display(), warning);
+            }
+            for error in &report.errors {
+                println!("{}: {}", path.display(), error);
+            }
+            if report.errors.is_empty() {
+                println!("{}: ok", path.display());
+                0
+            } else {
+                1
+            }
+        }
+        Err(e) => {
+            println!("{}: {:#}", path.display(), e);
+            1
+        }
+    }
 }
 
 /// Cancels `shutdown` on the first SIGINT or SIGTERM. A second signal exits

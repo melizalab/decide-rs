@@ -27,7 +27,7 @@ use serde::Deserialize;
 use serde_value::Value;
 use sha3::{digest::Update, Digest, Sha3_256};
 use std::convert::TryFrom;
-use std::{collections::HashMap, time::Duration};
+use std::{collections::HashMap, path::PathBuf, time::Duration};
 use std::{fs::File, io::Read};
 use tmq::Multipart;
 use tokio::{
@@ -40,6 +40,7 @@ extern crate tracing;
 use tracing::instrument;
 
 mod components;
+pub mod presets;
 use components::ComponentKind;
 
 pub mod run;
@@ -73,6 +74,159 @@ pub struct ComponentCollection {
     state_updates: Option<mpsc::UnboundedReceiver<StateUpdate>>,
 }
 
+/// Where decide-core reads its components from: `components.yml` in the
+/// user's config directory (`~/.config/decide/` on Linux).
+pub fn config_path() -> anyhow::Result<PathBuf> {
+    Ok(ProjectDirs::from("org", "meliza", "decide")
+        .ok_or(ControllerError::NoConfigDir)?
+        .config_dir()
+        .join("components.yml"))
+}
+
+/// What `check_config` found in a components file.
+#[derive(Debug, Default)]
+pub struct ConfigReport {
+    /// Problems that stop the controller from starting, one per component.
+    pub errors: Vec<String>,
+    /// Likely mistakes that the controller ignores: a component name used more
+    /// than once, of which only the last is used, and keys that a driver's
+    /// configuration doesn't have.
+    pub warnings: Vec<String>,
+}
+
+/// Checks a components configuration without creating any component, so no
+/// hardware is touched: the file must parse, and each component must name a known
+/// driver and give it a configuration that driver accepts, by the same parsing the
+/// controller uses at startup. Reports one error per component that fails, and
+/// warnings for repeated names and unknown keys, sorted by component name. Returns
+/// an error if the file can't be read or isn't a components file at all.
+pub fn check_config<T: Read>(mut config_reader: T) -> anyhow::Result<ConfigReport> {
+    let mut file_buf: Vec<u8> = Vec::new();
+    config_reader
+        .read_to_end(&mut file_buf)
+        .map_err(|e| ControllerError::ConfigReadError {
+            path: None,
+            source: e,
+        })?;
+    let components_config: ComponentsConfig =
+        serde_yaml::from_slice(&file_buf[..]).map_err(ControllerError::from)?;
+    let mut report = ConfigReport::default();
+    // Parsing into a map keeps only the last of several components with one name.
+    let names: ComponentNames = serde_yaml::from_slice(&file_buf[..])?;
+    let mut seen = std::collections::HashSet::new();
+    let mut repeated: Vec<_> = names
+        .0
+        .into_iter()
+        .filter(|name| !seen.insert(name.clone()))
+        .collect();
+    repeated.sort();
+    repeated.dedup();
+    for name in repeated {
+        report.warnings.push(format!(
+            "{:?} is defined more than once; only the last one is used",
+            name
+        ));
+    }
+    let schemas: HashMap<_, _> = ComponentKind::config_schemas().into_iter().collect();
+    let mut components: Vec<_> = components_config.0.into_iter().collect();
+    components.sort_by(|a, b| a.0 .0.cmp(&b.0 .0));
+    for (name, ComponentsConfigItem { driver, config }) in components {
+        if let (Some(schema), Value::Map(fields)) = (schemas.get(driver.as_str()), &config) {
+            let known = schema.get("properties").and_then(|p| p.as_object());
+            for field in fields.keys() {
+                if let Value::String(key) = field {
+                    if !known.map_or(false, |k| k.contains_key(key)) {
+                        report.warnings.push(format!(
+                            "{:?} ({}): unknown key {:?} is ignored",
+                            name.0, driver, key
+                        ));
+                    }
+                }
+            }
+        }
+        if let Err(e) = ComponentKind::check_config(&driver, config) {
+            report
+                .errors
+                .push(format!("{:?} ({}): {:#}", name.0, driver, e));
+        }
+    }
+    Ok(report)
+}
+
+/// The JSON Schema for a components file, built from each driver's configuration
+/// schema: a map from component names to a `driver` and its `config`. Editors that
+/// read JSON Schema can use it to complete and check `components.yml`.
+pub fn components_schema() -> serde_json::Value {
+    use serde_json::{json, Map, Value as Json};
+    let mut definitions = Map::new();
+    let drivers: Vec<Json> = ComponentKind::config_schemas()
+        .into_iter()
+        .map(|(driver, schema)| {
+            let mut config = schema.to_value();
+            if let Some(config) = config.as_object_mut() {
+                config.remove("$schema");
+                if let Some(Json::Object(defs)) = config.remove("$defs") {
+                    definitions.extend(defs);
+                }
+            }
+            let description = config.get("description").cloned();
+            let mut entry = json!({
+                "title": driver,
+                "type": "object",
+                "properties": {
+                    "driver": { "const": driver },
+                    "config": config,
+                },
+                "required": ["driver", "config"],
+            });
+            if let Some(description) = description {
+                entry["description"] = description;
+            }
+            entry
+        })
+        .collect();
+    let mut schema = json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "decide-core components",
+        "description": "The components decide-core runs, by name. Each names a driver and gives its configuration.",
+        "type": "object",
+        "additionalProperties": { "oneOf": drivers },
+    });
+    if !definitions.is_empty() {
+        schema["$defs"] = Json::Object(definitions);
+    }
+    schema
+}
+
+/// The component names in a components file, in order and with any repeats, which
+/// parsing into a map would lose.
+struct ComponentNames(Vec<String>);
+
+impl<'de> Deserialize<'de> for ComponentNames {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        struct Names;
+        impl<'de> serde::de::Visitor<'de> for Names {
+            type Value = ComponentNames;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a map of components")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let mut names = Vec::new();
+                while let Some((name, _)) = map.next_entry::<String, serde::de::IgnoredAny>()? {
+                    names.push(name);
+                }
+                Ok(ComponentNames(names))
+            }
+        }
+        deserializer.deserialize_map(Names)
+    }
+}
+
 #[derive(Deserialize, Debug)]
 struct ComponentsConfig(HashMap<ComponentName, ComponentsConfigItem>);
 
@@ -85,10 +239,7 @@ struct ComponentsConfigItem {
 impl ComponentCollection {
     #[instrument]
     pub fn new() -> anyhow::Result<Self> {
-        let config_file = ProjectDirs::from("org", "meliza", "decide")
-            .ok_or(ControllerError::NoConfigDir)?
-            .config_dir()
-            .join("components.yml");
+        let config_file = config_path()?;
         let reader = File::open(&config_file).map_err(|e| ControllerError::ConfigReadError {
             path: Some(config_file),
             source: e,
@@ -427,6 +578,107 @@ right:
             times.windows(2).all(|w| w[0] <= w[1]),
             "times went backwards"
         );
+    }
+
+    #[test]
+    fn checks_a_valid_config() {
+        let report = check_config(CONFIG.as_bytes()).unwrap();
+        assert!(report.errors.is_empty(), "{:?}", report);
+        assert!(report.warnings.is_empty(), "{:?}", report);
+    }
+
+    #[test]
+    fn checks_warn_about_unknown_keys_and_repeated_names() {
+        let config = "
+lamp:
+  driver: Lights
+  config:
+    pin: 4
+    pni: 5
+lamp:
+  driver: Lights
+  config:
+    pin: 4
+    pni: 5
+";
+        let report = check_config(config.as_bytes()).unwrap();
+        assert!(report.errors.is_empty(), "{:?}", report);
+        assert_eq!(
+            report.warnings,
+            vec![
+                "\"lamp\" is defined more than once; only the last one is used",
+                "\"lamp\" (Lights): unknown key \"pni\" is ignored",
+            ]
+        );
+    }
+
+    #[test]
+    fn every_driver_has_a_described_config_schema() {
+        let schema = components_schema();
+        let drivers = schema["additionalProperties"]["oneOf"].as_array().unwrap();
+        assert_eq!(drivers.len(), ComponentKind::config_schemas().len());
+        for entry in drivers {
+            let driver = entry["title"].as_str().unwrap();
+            let config = &entry["properties"]["config"];
+            assert_eq!(config["type"], "object", "{}", driver);
+            assert!(
+                entry["description"].is_string(),
+                "{} has no description",
+                driver
+            );
+            // every field has help text, for editors and the configuration tool
+            for (field, property) in config["properties"].as_object().unwrap() {
+                assert!(
+                    property["description"].is_string(),
+                    "{}.{} has no description",
+                    driver,
+                    field
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn schema_shows_defaults_and_required_fields() {
+        let schema = components_schema();
+        let tof = schema["additionalProperties"]["oneOf"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["title"] == "TofSensor")
+            .unwrap();
+        let config = &tof["properties"]["config"];
+        assert_eq!(config["properties"]["polling"]["default"], true);
+        let required = config["required"].as_array().unwrap();
+        assert!(required.contains(&"budget".into()));
+        assert!(!required.contains(&"polling".into()));
+    }
+
+    #[test]
+    fn checks_report_each_bad_component() {
+        let config = "
+fine:
+  driver: Lights
+  config:
+    pin: 4
+typo:
+  driver: Light
+  config:
+    pin: 4
+missing:
+  driver: Lights
+  config: {}
+";
+        let problems = check_config(config.as_bytes()).unwrap().errors;
+        assert_eq!(problems.len(), 2, "{:?}", problems);
+        assert!(problems[0].starts_with("\"missing\" (Lights): could not deserialize config"));
+        assert!(problems[0].contains("pin"), "{:?}", problems);
+        assert!(problems[1].starts_with("\"typo\" (Light): unrecognized component driver"));
+    }
+
+    #[test]
+    fn checks_reject_a_file_that_is_not_a_components_file() {
+        assert!(check_config("just: a string".as_bytes()).is_err());
     }
 
     /// A worker that stands in for a component whose `init()` takes `delay`, then

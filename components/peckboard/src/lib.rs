@@ -4,6 +4,7 @@ use futures::stream::StreamExt;
 use gpio_cdev::{
     AsyncLineEventHandle, Chip, EventRequestFlags, EventType, LineRequestFlags, MultiLineHandle,
 };
+use schemars::JsonSchema;
 use serde::Deserialize;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -492,21 +493,40 @@ fn record_state(last_state: &Mutex<proto::KeyState>, state: &proto::KeyState) ->
     }
 }
 
-#[derive(Deserialize)]
+/// Configuration for the peckboard's keys (`PeckboardKeys`): one IR beam per key,
+/// read through a PCF8575 GPIO expander that signals changes on an interrupt line.
+#[derive(Deserialize, JsonSchema)]
 pub struct PeckboardConfig {
+    /// The GPIO chip of the BeagleBone line wired to the expander's interrupt, e.g.
+    /// /dev/gpiochip2.
     interrupt_chip: String,
+    /// The offset of the interrupt line on `interrupt_chip`, e.g. 25.
     interrupt_offset: u32,
+    /// The expander's GPIO chip, e.g. /dev/gpiochip4.
     device_chip: String,
+    /// The offsets of the right, center and left keys' lines on `device_chip`, in
+    /// that order, e.g. [13, 14, 15].
     key_offsets: Vec<u32>,
+    /// The offsets of the keys' IR emitter lines on `device_chip`, e.g. [9, 10, 11];
+    /// they are turned on at startup and off at shutdown.
     ir_offsets: Vec<u32>,
 }
 
-#[derive(Deserialize)]
+/// Configuration for the finchboard's keys (`FinchboardKeys`): a left and a right
+/// key with two IR beams each, read through a PCF8575 GPIO expander that signals
+/// changes on an interrupt line.
+#[derive(Deserialize, JsonSchema)]
 pub struct FinchboardConfig {
+    /// The GPIO chip of the BeagleBone line wired to the expander's interrupt, e.g.
+    /// /dev/gpiochip2.
     interrupt_chip: String,
+    /// The offset of the interrupt line on `interrupt_chip`, e.g. 25.
     interrupt_offset: u32,
+    /// The expander's GPIO chip, e.g. /dev/gpiochip4.
     device_chip: String,
+    /// The offsets of the left key's beam lines on `device_chip`, e.g. [12, 13].
     left_offsets: Vec<u32>,
+    /// The offsets of the right key's beam lines on `device_chip`, e.g. [14, 15].
     right_offsets: Vec<u32>,
 }
 
