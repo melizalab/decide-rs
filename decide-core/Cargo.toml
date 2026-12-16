@@ -1,6 +1,6 @@
 [package]
 name = "decide-core"
-version = "1.2.0-alpha.1"
+version = "1.2.0-alpha.2"
 authors = ["Jonah Weissman <jonahrweissman@gmail.com>", "Bao Le <uac6qw@virginia.edu>"]
 edition = "2018"
 build = "build.rs"
