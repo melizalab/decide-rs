@@ -5,6 +5,7 @@ use thiserror::Error;
 use async_trait::async_trait;
 use atomic_wait::{wait, wake_all};
 use decide_protocol::{error::DecideError, Component, StateSender};
+use gpio_cdev::{Chip, LineHandle, LineRequestFlags};
 use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
 use std::sync::{atomic::AtomicBool, Arc};
 use std::time::Duration;
@@ -50,6 +51,10 @@ pub struct TofSensor {
     range: Arc<[AtomicU16; 2]>,
     state_sender: StateSender,
     task: Option<JoinHandle<()>>,
+    enabled: bool,
+    /// The sensor's XSHUT line, if the configuration names it: high while the
+    /// sensor is in use, low to hold it in shutdown (#71).
+    xshut: Option<LineHandle>,
 }
 
 pub struct Prox4040Sensor {
@@ -70,7 +75,9 @@ impl Component for TofSensor {
 
     fn new(config: Self::Config, state_sender: StateSender) -> Self {
         TofSensor {
-            polling: Arc::new(AtomicU32::new(initial_polling(config.polling))),
+            polling: Arc::new(AtomicU32::new(initial_polling(
+                config.enabled && config.polling,
+            ))),
             blocking: Arc::new(AtomicBool::new(false)),
             range: Arc::new([
                 AtomicU16::new(config.min_range),
@@ -78,6 +85,8 @@ impl Component for TofSensor {
             ]),
             state_sender,
             task: None,
+            enabled: config.enabled,
+            xshut: None,
         }
     }
 
@@ -87,6 +96,34 @@ impl Component for TofSensor {
         let obj_range = Arc::clone(&self.range);
         let obj_polling = Arc::clone(&self.polling);
         let obj_blocking = Arc::clone(&self.blocking);
+
+        // Take the XSHUT line first: high brings the sensor out of shutdown, low holds
+        // a disabled sensor there.
+        if let Some(xshut) = &config.xshut {
+            let handle = request_xshut(xshut, config.enabled)
+                .map_err(|_e| DecideError::Component {
+                    source: TofError::InvalidFs {
+                        path: format!("{} line {}", xshut.chip, xshut.line),
+                    }
+                    .into(),
+                })
+                .unwrap();
+            self.xshut = Some(handle);
+            if config.enabled {
+                tokio::time::sleep(XSHUT_BOOT).await;
+            }
+        }
+        if !config.enabled {
+            tracing::info!(
+                "rangefinder vl53l4cd disabled in the configuration{}",
+                if config.xshut.is_some() {
+                    "; held in shutdown"
+                } else {
+                    ""
+                }
+            );
+            return;
+        }
 
         // Open and set up the sensor before spawning the task, so a failure stops startup (#68).
         let dev = i2c::LinuxI2c::new(
@@ -184,11 +221,8 @@ impl Component for TofSensor {
     }
 
     fn change_state(&mut self, state: Self::State) -> decide_protocol::Result<()> {
-        let polling = if state.polling {
-            POLLING_ON
-        } else {
-            POLLING_OFF
-        };
+        let polling = requested_polling(self.enabled, state.polling)
+            .map_err(|e| DecideError::Component { source: e.into() })?;
         self.polling.store(polling, Ordering::Release);
         wake_all(self.polling.as_ref());
         Ok(())
@@ -210,6 +244,14 @@ impl Component for TofSensor {
     async fn shutdown(&mut self) {
         if let Some(task) = self.task.take() {
             stop_task("vl53l4cd", &self.polling, task).await;
+        }
+        // Leave the sensor in shutdown, with its emitter off. The expander keeps the
+        // line low after the controller exits.
+        if let Some(xshut) = self.xshut.take() {
+            match xshut.set_value(0) {
+                Ok(()) => tracing::debug!("rangefinder vl53l4cd XSHUT set low"),
+                Err(e) => tracing::error!("rangefinder vl53l4cd could not set XSHUT low: {e}"),
+            }
         }
     }
 }
@@ -407,6 +449,9 @@ const POLLING_OFF: u32 = 0;
 const POLLING_ON: u32 = 1;
 const POLLING_STOP: u32 = 2;
 
+// The VL53L4CD boots within 1.2 ms of XSHUT going high (tBOOT in the datasheet).
+const XSHUT_BOOT: Duration = Duration::from_millis(2);
+
 // Longer than a VL53L4CD measurement at the largest timing budget (200 ms).
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -495,6 +540,26 @@ async fn stop_task(sensor: &str, polling: &AtomicU32, mut task: JoinHandle<()>) 
     }
 }
 
+/// Requests the XSHUT line as an output, high if the sensor is enabled and low to
+/// hold it in shutdown.
+fn request_xshut(xshut: &GpioLine, enabled: bool) -> Result<LineHandle, gpio_cdev::Error> {
+    Chip::new(&xshut.chip)?.get_line(xshut.line)?.request(
+        LineRequestFlags::OUTPUT,
+        enabled as u8,
+        "decide-rs vl53l4cd xshut",
+    )
+}
+
+/// The value of `polling` a client's state change asks for. A disabled sensor can
+/// only stay off.
+fn requested_polling(enabled: bool, polling: bool) -> Result<u32, TofError> {
+    match (enabled, polling) {
+        (false, true) => Err(TofError::Disabled),
+        (_, true) => Ok(POLLING_ON),
+        (_, false) => Ok(POLLING_OFF),
+    }
+}
+
 pub mod proto {
     include!(concat!(env!("OUT_DIR"), "/_.rs"));
 }
@@ -519,6 +584,28 @@ pub struct TofConfig {
     /// py_crust's rangefinder experiments rely on.
     #[serde(default = "polling_default")]
     polling: bool,
+    /// The GPIO line wired to the sensor's XSHUT pin, which holds it in shutdown
+    /// while low (#71). The controller sets it high at startup and low when it
+    /// stops, so the sensor doesn't show in i2cdetect after that until the line is
+    /// set high again. On a finchboard it is the expander's line 2; leave it out
+    /// for a breakout, which pulls XSHUT high itself.
+    #[serde(default)]
+    xshut: Option<GpioLine>,
+    /// Whether the sensor is used. If false, the controller skips its setup and
+    /// holds it in shutdown through `xshut`, if given; the component stays, so
+    /// clients can find it, but reports not polling and refuses to start. Defaults
+    /// to true.
+    #[serde(default = "enabled_default")]
+    enabled: bool,
+}
+
+/// A GPIO line, e.g. `{chip: /dev/gpiochip4, line: 2}`.
+#[derive(Deserialize, JsonSchema)]
+pub struct GpioLine {
+    /// The GPIO chip, e.g. /dev/gpiochip4.
+    chip: String,
+    /// The line's offset on the chip.
+    line: u32,
 }
 
 /// Configuration for the VCNL4040 (`Prox4040Sensor`).
@@ -544,6 +631,10 @@ pub struct Prox4040Config {
 }
 
 fn polling_default() -> bool {
+    true
+}
+
+fn enabled_default() -> bool {
     true
 }
 
@@ -575,6 +666,8 @@ pub enum TofError {
     I2CError { tag: String },
     #[error("too many consecutive failed measurements from device.")]
     MeasureError,
+    #[error("the rangefinder is disabled in the configuration (enabled: false)")]
+    Disabled,
 }
 
 #[cfg(test)]
@@ -768,6 +861,38 @@ max_range: 180
     fn vcnl4040_accepts_old_configs() {
         let prox: Prox4040Config = config(VL53L4CD_CONFIG);
         assert_eq!(prox.budget, Some(50));
+    }
+
+    #[test]
+    fn xshut_is_optional_and_the_sensor_enabled_by_default() {
+        let tof: TofConfig = config(VL53L4CD_CONFIG);
+        assert!(tof.xshut.is_none());
+        assert!(tof.enabled);
+    }
+
+    #[test]
+    fn xshut_names_a_gpio_line() {
+        let tof: TofConfig = config(&format!(
+            "{VL53L4CD_CONFIG}xshut: {{chip: /dev/gpiochip4, line: 2}}\n"
+        ));
+        let xshut = tof.xshut.unwrap();
+        assert_eq!(xshut.chip, "/dev/gpiochip4");
+        assert_eq!(xshut.line, 2);
+    }
+
+    // A disabled sensor never starts polling, whatever `polling` says, and a client
+    // can't turn it on (#71).
+    #[test]
+    fn a_disabled_sensor_stays_off() {
+        let tof: TofConfig = config(&format!("{VL53L4CD_CONFIG}enabled: false\n"));
+        assert!(!tof.enabled);
+        assert_eq!(initial_polling(tof.enabled && tof.polling), POLLING_OFF);
+        assert!(matches!(
+            requested_polling(false, true),
+            Err(TofError::Disabled)
+        ));
+        assert_eq!(requested_polling(false, false).unwrap(), POLLING_OFF);
+        assert_eq!(requested_polling(true, true).unwrap(), POLLING_ON);
     }
 
     #[test]
