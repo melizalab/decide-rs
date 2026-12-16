@@ -1,5 +1,4 @@
 use alsa::pcm::{Access, Format, HwParams, State, PCM};
-use atomic_wait::wake_all;
 use decide_protocol::error::DecideError;
 use expanduser::expanduser;
 use schemars::JsonSchema;
@@ -10,125 +9,106 @@ use sndfile::{ReadOptions, SndFileIO};
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs::File;
-use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use thiserror::Error;
 use walkdir::WalkDir;
 
+/// Loads the stimuli that the experiment file at `conf_path` lists from its
+/// `stimulus_root` into `queue`, and returns how many were loaded. A file that
+/// can't be read or parsed is an error, so the client hears about it, rather than
+/// a panic that stops the component (#76). Listed stimuli with no `.wav` file are
+/// logged and skipped.
 pub fn import_audio(
-    switch: Arc<AtomicU32>,
-    queue: Arc<Mutex<HashMap<OsString, (Vec<i16>, u32)>>>,
+    queue: &Mutex<HashMap<OsString, (Vec<i16>, u32)>>,
     channels: bool,
-    conf_path: String,
-    audio_count: Arc<AtomicU32>,
-) {
-    thread::spawn(move || {
-        tracing::info!(
-            "sound-alsa importing audio from config file {:?}",
-            conf_path
-        );
-        let config_file_path = Path::new(&conf_path);
-        let config_file = File::open(config_file_path)
-            .map_err(|_e| DecideError::Component {
-                source: PlaybackError::FileAccessError {
-                    file: conf_path.clone(),
-                }
-                .into(),
-            })
-            .unwrap();
-        let exp_config: ConfFile = serde_json::from_reader(config_file)
-            .map_err(|e| DecideError::Component { source: e.into() })
-            .unwrap();
-        // important to retain the error of parsing process
-
-        let stim_root = expanduser(&exp_config.stimulus_root).unwrap();
-        tracing::info!(
-            "sound-alsa stimuli folder specified by config file: {:?}",
-            &stim_root
-        );
-        let playlist = exp_config.get_names();
-        for entry in WalkDir::new(stim_root)
-            .into_iter()
-            .filter_map(|e| e.ok())
-            .filter(|e| !e.file_type().is_dir())
-            .filter(|e| {
-                e.file_name()
-                    .to_str()
-                    .map(|s| e.depth() == 0 || !s.starts_with("."))
-                    .unwrap_or(false)
-            })
-        {
-            let fname = Path::new(&entry.file_name().to_str().unwrap())
-                .file_stem()
-                .unwrap()
-                .to_os_string();
-            if playlist.contains(&fname) {
-                let path = entry.path();
-                let mut stim_queue = queue
-                    .lock()
-                    .map_err(|_e| DecideError::Component {
-                        source: PlaybackError::PlaybackMemoryError {
-                            tag: "stimulus queue lock".to_string(),
-                        }
-                        .into(),
-                    })
-                    .unwrap(); // this will block if playback is underway
-                               //avoid duplicates
-                if !stim_queue.contains_key(&fname) {
-                    //make sure file is an audio file with "wav" extension
-                    if path.extension().is_some_and(|ext| ext == "wav") {
-                        let mut audio_file = sndfile::OpenOptions::ReadOnly(ReadOptions::Auto)
-                            .from_path(path)
-                            .map_err(|_e| DecideError::Component {
-                                source: PlaybackError::FileAccessError {
-                                    file: String::from(path.to_str().unwrap()),
-                                }
-                                .into(),
-                            })
-                            .unwrap();
-                        let wav: Vec<i16> = audio_file
-                            .read_all_to_vec()
-                            .map_err(|_e| DecideError::Component {
-                                source: PlaybackError::StimParseError {
-                                    file: fname.clone(),
-                                }
-                                .into(),
-                            })
-                            .unwrap();
-                        let wav_channels = audio_file.get_channels();
-                        let hw_channels = if channels { 2 } else { 1 };
-                        tracing::info!("Importing file {:?}", fname);
-                        let stim = process_audio(wav, wav_channels, hw_channels);
-                        stim_queue.insert(OsString::from(fname.clone()), stim);
-                    }
-                }
-            } else {
-                continue;
-            }
+    conf_path: &str,
+) -> Result<u32, PlaybackError> {
+    tracing::info!(
+        "sound-alsa importing audio from config file {:?}",
+        conf_path
+    );
+    let config_file = File::open(conf_path).map_err(|e| PlaybackError::FileAccessError {
+        file: format!("{conf_path} ({e})"),
+    })?;
+    let exp_config: ConfFile =
+        serde_json::from_reader(config_file).map_err(|e| PlaybackError::ConfigParseError {
+            file: conf_path.to_string(),
+            reason: e.to_string(),
+        })?;
+    let stim_root =
+        expanduser(&exp_config.stimulus_root).map_err(|e| PlaybackError::FileAccessError {
+            file: format!("{} ({e})", exp_config.stimulus_root),
+        })?;
+    if !stim_root.is_dir() {
+        return Err(PlaybackError::FileAccessError {
+            file: format!("{} (not a readable directory)", stim_root.display()),
+        });
+    }
+    tracing::info!(
+        "sound-alsa stimuli folder specified by config file: {:?}",
+        &stim_root
+    );
+    let playlist = exp_config.get_names();
+    let hw_channels = if channels { 2 } else { 1 };
+    let mut loaded = HashMap::new();
+    for entry in WalkDir::new(&stim_root)
+        .into_iter()
+        .filter_map(|e| e.ok())
+        .filter(|e| !e.file_type().is_dir())
+        .filter(|e| {
+            e.file_name()
+                .to_str()
+                .map(|s| e.depth() == 0 || !s.starts_with("."))
+                .unwrap_or(false)
+        })
+    {
+        let path = entry.path();
+        if !path.extension().is_some_and(|ext| ext == "wav") {
+            continue;
         }
-        tracing::info!("sound-alsa import completed");
-        //add number of stims:
-        let length = queue
-            .lock()
-            .map_err(|_e| DecideError::Component {
-                source: PlaybackError::PlaybackMemoryError {
-                    tag: "stimulus queue lock".to_string(),
-                }
-                .into(),
-            })
-            .unwrap()
-            .keys()
-            .len() as u32;
-        audio_count.store(length, Ordering::Relaxed);
-        //ref line 117
-        switch.store(0, Ordering::Release);
-        let sw = switch.as_ref();
-        wake_all(sw);
-    })
-    .join()
-    .expect("Sound-Alsa: Import Failed!");
+        let Some(fname) = path.file_stem().map(|stem| stem.to_os_string()) else {
+            continue;
+        };
+        if !playlist.contains(&fname) || loaded.contains_key(&fname) {
+            continue;
+        }
+        let mut audio_file = sndfile::OpenOptions::ReadOnly(ReadOptions::Auto)
+            .from_path(path)
+            .map_err(|e| PlaybackError::FileAccessError {
+                file: format!("{} ({e:?})", path.display()),
+            })?;
+        let wav: Vec<i16> =
+            audio_file
+                .read_all_to_vec()
+                .map_err(|_e| PlaybackError::StimParseError {
+                    file: fname.clone(),
+                })?;
+        let wav_channels = audio_file.get_channels();
+        tracing::info!("Importing file {:?}", fname);
+        loaded.insert(fname, process_audio(wav, wav_channels, hw_channels));
+    }
+    let missing: Vec<_> = playlist
+        .iter()
+        .filter(|name| !loaded.contains_key(*name))
+        .collect();
+    if !missing.is_empty() {
+        tracing::warn!(
+            "sound-alsa found no .wav file under {:?} for {:?}",
+            stim_root,
+            missing
+        );
+    }
+    let count = loaded.len() as u32;
+    let mut queue = queue
+        .lock()
+        .map_err(|_e| PlaybackError::PlaybackMemoryError {
+            tag: "stimulus queue lock".to_string(),
+        })?;
+    queue.extend(loaded);
+    tracing::info!("sound-alsa import completed: {} stimuli", count);
+    Ok(count)
 }
 
 pub fn process_audio(wav: Vec<i16>, wav_channels: usize, hw_channels: u32) -> (Vec<i16>, u32) {
@@ -402,8 +382,10 @@ impl ConfFile {
 
 #[derive(Error, Debug)]
 pub enum PlaybackError {
-    #[error("error trying to open file {file:?}")]
+    #[error("could not read {file}")]
     FileAccessError { file: String },
+    #[error("could not parse the stimulus file {file:?}: {reason}")]
+    ConfigParseError { file: String, reason: String },
     #[error("error trying to read wav file {file:?}")]
     StimParseError { file: OsString },
     #[error("error trying to set up {tag:?} for playback hardware. Check physical connections.")]

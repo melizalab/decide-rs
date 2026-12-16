@@ -345,56 +345,52 @@ impl Component for AlsaPlayback {
         //stop playback & initiate import when params are changed:
         self.playback.store(0, Ordering::Release);
 
-        //import
-        let current_conf: String = self
-            .conf_path
+        // Import only when the file changes. The path is kept, not taken, so asking
+        // for the same file again neither clears it nor reloads the stimuli.
+        let mut current_conf = self.conf_path.lock().map_err(|_e| DecideError::Component {
+            source: PlaybackError::PlaybackMemoryError {
+                tag: "config path lock".to_string(),
+            }
+            .into(),
+        })?;
+        tracing::info!(
+            "sound-alsa current config file :{:?}, provided config file {:?}",
+            *current_conf,
+            params.conf_path
+        );
+        if params.conf_path == *current_conf {
+            return Ok(());
+        }
+        // this will block if playback is underway
+        self.playback_queue
             .lock()
             .map_err(|_e| DecideError::Component {
                 source: PlaybackError::PlaybackMemoryError {
-                    tag: "config path lock".to_string(),
+                    tag: "stimulus queue lock".to_string(),
                 }
                 .into(),
             })?
-            .drain(..)
-            .collect();
-
-        tracing::info!(
-            "sound-alsa current config file :{:?}, provided config file {:?}",
-            current_conf.clone(),
-            params.conf_path
-        );
-
-        if params.conf_path != current_conf {
-            let mut stim_queue =
-                self.playback_queue
-                    .lock()
-                    .map_err(|_e| DecideError::Component {
-                        source: PlaybackError::PlaybackMemoryError {
-                            tag: "stimulus queue lock".to_string(),
-                        }
-                        .into(),
-                    })?; // this will block if playback is underway
-            stim_queue.clear();
-            std::mem::drop(stim_queue);
-            self.import_switch.store(1, Ordering::Release);
-            let import_switch = self.import_switch.clone();
-            let queue = self.playback_queue.clone();
-            let mut current_conf = self.conf_path.lock().map_err(|_e| DecideError::Component {
-                source: PlaybackError::PlaybackMemoryError {
-                    tag: "config path lock".to_string(),
-                }
-                .into(),
-            })?; // this will block if playback is underway
-            *current_conf = params.conf_path.clone();
-            tasklets::import_audio(
-                import_switch,
-                queue,
-                self.channels.clone(),
-                params.conf_path,
-                self.audio_count.clone(),
-            )
-        };
-        Ok(())
+            .clear();
+        self.audio_count.store(0, Ordering::Relaxed);
+        self.import_switch.store(1, Ordering::Release);
+        let imported =
+            tasklets::import_audio(&self.playback_queue, self.channels, &params.conf_path);
+        // The playback thread waits for the import to finish, whether or not it worked.
+        self.import_switch.store(0, Ordering::Release);
+        wake_all(self.import_switch.as_ref());
+        match imported {
+            Ok(count) => {
+                self.audio_count.store(count, Ordering::Relaxed);
+                *current_conf = params.conf_path;
+                Ok(())
+            }
+            Err(e) => {
+                // A failed file isn't kept, so asking for it again retries.
+                tracing::error!("sound-alsa could not import stimuli: {e}");
+                *current_conf = String::new();
+                Err(DecideError::Component { source: e.into() })
+            }
+        }
     }
 
     fn get_state(&self) -> Self::State {
@@ -528,6 +524,97 @@ mod tests {
         assert!(error.contains("song_2"), "{error}");
         assert_eq!(playback.playback.load(Ordering::Acquire), 0);
         assert_eq!(*playback.audio_id.lock().unwrap(), "None");
+    }
+
+    /// A fresh directory with `song_1.wav` (four silent mono frames) and a
+    /// stimulus file listing `names`.
+    fn stimulus_dir(test: &str, names: &[&str]) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("sound-alsa-{test}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let data = [0u8; 8];
+        let mut wav = Vec::new();
+        wav.extend(b"RIFF");
+        wav.extend((36 + data.len() as u32).to_le_bytes());
+        wav.extend(b"WAVEfmt ");
+        wav.extend(16u32.to_le_bytes());
+        wav.extend(1u16.to_le_bytes()); // PCM
+        wav.extend(1u16.to_le_bytes()); // mono
+        wav.extend(44100u32.to_le_bytes());
+        wav.extend((44100u32 * 2).to_le_bytes());
+        wav.extend(2u16.to_le_bytes());
+        wav.extend(16u16.to_le_bytes());
+        wav.extend(b"data");
+        wav.extend((data.len() as u32).to_le_bytes());
+        wav.extend(data);
+        std::fs::write(dir.join("song_1.wav"), wav).unwrap();
+        let stimuli: Vec<String> = names
+            .iter()
+            .map(|n| format!("{{\"name\": \"{n}\"}}"))
+            .collect();
+        std::fs::write(
+            dir.join("stimuli.json"),
+            format!(
+                "{{\"stimulus_root\": {:?}, \"stimuli\": [{}]}}",
+                dir.display().to_string(),
+                stimuli.join(", ")
+            ),
+        )
+        .unwrap();
+        dir
+    }
+
+    fn load(playback: &mut AlsaPlayback, path: &std::path::Path) -> decide_protocol::Result<()> {
+        playback.set_parameters(proto::SaParams {
+            conf_path: path.display().to_string(),
+            audio_count: 0,
+            sample_rate: 44100,
+        })
+    }
+
+    // Listed stimuli with no file are skipped; asking for the same file again keeps
+    // it and its stimuli, where it used to clear the path.
+    #[test]
+    fn stimuli_load_from_the_listed_files() {
+        let dir = stimulus_dir("load", &["song_1", "song_2"]);
+        let mut playback = playback();
+        load(&mut playback, &dir.join("stimuli.json")).unwrap();
+        assert!(playback.has_stimulus("song_1").unwrap());
+        assert!(!playback.has_stimulus("song_2").unwrap());
+        assert_eq!(playback.get_parameters().audio_count, 1);
+        load(&mut playback, &dir.join("stimuli.json")).unwrap();
+        let params = playback.get_parameters();
+        assert_eq!(
+            params.conf_path,
+            dir.join("stimuli.json").display().to_string()
+        );
+        assert_eq!(params.audio_count, 1);
+        assert_eq!(playback.import_switch.load(Ordering::Acquire), 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    // A file decide-core can't read, or can't parse, gets an error reply and leaves
+    // the component working, where it used to stop it.
+    #[test]
+    fn a_bad_stimulus_file_is_an_error_reply() {
+        let dir = stimulus_dir("bad", &["song_1"]);
+        let mut playback = playback();
+        let error = load(&mut playback, &dir.join("missing.json"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("missing.json"), "{error}");
+        std::fs::write(dir.join("broken.json"), "{ not json").unwrap();
+        let error = load(&mut playback, &dir.join("broken.json"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("could not parse"), "{error}");
+        let params = playback.get_parameters();
+        assert_eq!((params.conf_path.as_str(), params.audio_count), ("", 0));
+        assert_eq!(playback.import_switch.load(Ordering::Acquire), 0);
+        // and a good file still loads afterwards
+        load(&mut playback, &dir.join("stimuli.json")).unwrap();
+        assert!(playback.has_stimulus("song_1").unwrap());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
