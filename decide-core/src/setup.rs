@@ -42,6 +42,12 @@ pub struct Hardware {
     pub device_chip: Option<String>,
     /// A bare rangefinder; ignored with a board, which brings its own or none.
     pub rangefinder: Option<Rangefinder>,
+    /// The bare rangefinder's I²C bus, e.g. /dev/i2c-1.
+    pub i2c_bus: Option<String>,
+    /// Whether the box has its USB sound card. `Some(false)` leaves sound playback
+    /// out, since the controller won't start without the card; `None` keeps the
+    /// base preset's.
+    pub sound: Option<bool>,
 }
 
 impl Hardware {
@@ -60,9 +66,13 @@ impl Hardware {
             (None, Some("Prox4040Sensor")) => Some(Rangefinder::Vcnl4040),
             _ => None,
         };
+        // A file without sound playback describes a box without a sound card; an
+        // empty file describes nothing.
+        let sound = (!components.is_empty()).then(|| driver_of("audio-playback").is_some());
         Hardware {
             board,
             rangefinder,
+            sound,
             ..Hardware::default()
         }
     }
@@ -189,6 +199,9 @@ pub fn propose(hardware: &Hardware, current: &Mapping) -> Proposal {
     let mut components = Mapping::new();
     for preset in presets {
         for (name, preset_entry) in parse(preset) {
+            if driver(&preset_entry) == "AlsaPlayback" && hardware.sound == Some(false) {
+                continue;
+            }
             let mut entry = match current.get(&name) {
                 Some(old) if driver(old) == driver(&preset_entry) => old.clone(),
                 _ => preset_entry,
@@ -230,6 +243,11 @@ fn apply_hardware(entry: &mut Value, hardware: &Hardware) {
             }
             if let Some(chip) = &hardware.device_chip {
                 set("device_chip", Value::from(chip.as_str()));
+            }
+        }
+        "TofSensor" | "Prox4040Sensor" if hardware.board.is_none() => {
+            if let Some(bus) = &hardware.i2c_bus {
+                set("i2c_bus", Value::from(bus.as_str()));
             }
         }
         "RGBLed" | "MonoLed" => {
@@ -342,6 +360,8 @@ mod tests {
             interrupt_offset: Some(line),
             device_chip: Some("/dev/gpiochip5".into()),
             rangefinder: None,
+            i2c_bus: None,
+            sound: Some(true),
         }
     }
 
@@ -461,6 +481,33 @@ mod tests {
             assert_eq!(described.rangefinder, hardware.rangefinder);
             assert!(propose(&described, &current).changes.is_empty());
         }
+    }
+
+    #[test]
+    fn a_box_without_a_sound_card_has_no_sound_playback() {
+        let silent = Hardware {
+            sound: Some(false),
+            ..finchboard_on(23)
+        };
+        let proposal = propose(&silent, &Mapping::new());
+        valid(&proposal);
+        assert!(!proposal.components.contains_key("audio-playback"));
+        // and the file then describes a box without one
+        let current = proposal.components;
+        assert_eq!(Hardware::described_by(&current).sound, Some(false));
+        assert!(propose(&Hardware::described_by(&current), &current)
+            .changes
+            .is_empty());
+        // a sound card plugged in later brings it back
+        let proposal = propose(&finchboard_on(23), &current);
+        assert_eq!(
+            proposal.changes,
+            vec![Change::Added {
+                name: "audio-playback".into(),
+                driver: "AlsaPlayback".into(),
+                wiring: vec![],
+            }]
+        );
     }
 
     #[test]

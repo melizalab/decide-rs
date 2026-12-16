@@ -40,6 +40,7 @@ extern crate tracing;
 use tracing::instrument;
 
 mod components;
+pub mod detect;
 pub mod presets;
 pub mod setup;
 use components::ComponentKind;

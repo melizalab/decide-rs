@@ -3,6 +3,7 @@
 //! and writes it, keeping the old file as a backup.
 use anyhow::Context;
 use argh::FromArgs;
+use decide_core::detect::{self, Prompt};
 use decide_core::setup::{propose, Board, Hardware, Rangefinder};
 use serde_yaml::Mapping;
 use std::io::Write;
@@ -13,7 +14,9 @@ use std::path::{Path, PathBuf};
 /// board. Shows the changes to the current file and asks before writing it; the
 /// old file is kept as a backup. Components the presets don't name, such as a
 /// lever, are kept, and so are settings in the current file, apart from the
-/// wiring given here. What isn't given comes from the current file.
+/// wiring. The board, its connector and a bare rangefinder are detected (stop
+/// decide-core first); what is given here overrides detection, and what neither
+/// finds comes from the current file.
 struct Args {
     /// the components file (default: ~/.config/decide/components.yml)
     #[argh(option)]
@@ -36,6 +39,42 @@ struct Args {
     /// write without asking
     #[argh(switch)]
     yes: bool,
+    /// don't look at the hardware; use only what is given and the current file
+    #[argh(switch)]
+    no_detect: bool,
+}
+
+/// Talks to the user on the terminal.
+struct Terminal {
+    /// answer every question with its default
+    defaults: bool,
+}
+
+impl Prompt for Terminal {
+    fn say(&mut self, message: &str) {
+        println!("{}", message);
+    }
+
+    fn ask(&mut self, question: &str, default: bool) -> bool {
+        if self.defaults {
+            println!("{} {}", question, if default { "yes" } else { "no" });
+            return default;
+        }
+        let hint = if default { "[Y/n]" } else { "[y/N]" };
+        match ask_line(&format!("{} {} ", question, hint)) {
+            Ok(answer) if answer.is_empty() => default,
+            Ok(answer) => matches!(answer.as_str(), "y" | "Y" | "yes"),
+            Err(_) => default,
+        }
+    }
+}
+
+fn ask_line(question: &str) -> anyhow::Result<String> {
+    print!("{}", question);
+    std::io::stdout().flush()?;
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer)?;
+    Ok(answer.trim().to_string())
 }
 
 fn main() {
@@ -63,28 +102,55 @@ fn run(args: Args) -> anyhow::Result<i32> {
         Mapping::new()
     };
 
+    let board = match args.board.as_deref() {
+        None => None,
+        Some("peckboard") => Some(Some(Board::Peckboard)),
+        Some("finchboard") => Some(Some(Board::Finchboard)),
+        Some("none") => Some(None),
+        Some(other) => anyhow::bail!("unknown board {:?}: peckboard, finchboard or none", other),
+    };
+    let rangefinder = match args.rangefinder.as_deref() {
+        None => None,
+        Some("vl53l4cd") => Some(Some(Rangefinder::Vl53l4cd)),
+        Some("vcnl4040") => Some(Some(Rangefinder::Vcnl4040)),
+        Some("none") => Some(None),
+        Some(other) => anyhow::bail!(
+            "unknown rangefinder {:?}: vl53l4cd, vcnl4040 or none",
+            other
+        ),
+    };
+
+    // the current file, then what was detected, then what was given
     let mut hardware = Hardware::described_by(&current);
-    if let Some(board) = args.board.as_deref() {
-        hardware.board = match board {
-            "peckboard" => Some(Board::Peckboard),
-            "finchboard" => Some(Board::Finchboard),
-            "none" => None,
-            other => anyhow::bail!("unknown board {:?}: peckboard, finchboard or none", other),
-        };
+    if !args.no_detect {
+        let mut terminal = Terminal { defaults: args.yes };
+        let found = detect::detect(&mut terminal, board, args.interrupt)?;
+        if let Some(b) = found.board {
+            hardware.board = b;
+        }
+        if let Some(r) = found.rangefinder {
+            hardware.rangefinder = r;
+        }
+        hardware.interrupt_offset = found.interrupt_offset;
+        hardware.device_chip = found.device_chip;
+        hardware.i2c_bus = found.i2c_bus;
+        if found.sound.is_some() {
+            hardware.sound = found.sound;
+        }
+        println!();
     }
-    if let Some(rangefinder) = args.rangefinder.as_deref() {
-        hardware.rangefinder = match rangefinder {
-            "vl53l4cd" => Some(Rangefinder::Vl53l4cd),
-            "vcnl4040" => Some(Rangefinder::Vcnl4040),
-            "none" => None,
-            other => anyhow::bail!(
-                "unknown rangefinder {:?}: vl53l4cd, vcnl4040 or none",
-                other
-            ),
-        };
+    if let Some(b) = board {
+        hardware.board = b;
     }
-    hardware.interrupt_offset = args.interrupt;
-    hardware.device_chip = args.device_chip;
+    if let Some(r) = rangefinder {
+        hardware.rangefinder = r;
+    }
+    if args.interrupt.is_some() {
+        hardware.interrupt_offset = args.interrupt;
+    }
+    if args.device_chip.is_some() {
+        hardware.device_chip = args.device_chip;
+    }
     if hardware.board.is_some() && hardware.rangefinder.is_some() {
         eprintln!("note: --rangefinder is ignored with a board; a finchboard has its own");
     }
