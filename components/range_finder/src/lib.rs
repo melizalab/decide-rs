@@ -109,6 +109,12 @@ impl Component for TofSensor {
                 })
                 .unwrap();
             self.xshut = Some(handle);
+            tracing::info!(
+                "rangefinder vl53l4cd XSHUT ({} line {}) set {}",
+                xshut.chip,
+                xshut.line,
+                if config.enabled { "high" } else { "low" }
+            );
             if config.enabled {
                 tokio::time::sleep(XSHUT_BOOT).await;
             }

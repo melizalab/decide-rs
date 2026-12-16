@@ -219,7 +219,7 @@ pub fn propose(hardware: &Hardware, current: &Mapping) -> Proposal {
             }
             let mut entry = match current.get(&name) {
                 Some(old) if driver(old) == driver(&preset_entry) => {
-                    with_missing_wiring(old, &preset_entry)
+                    with_preset_wiring(old, &preset_entry)
                 }
                 _ => preset_entry,
             };
@@ -244,17 +244,26 @@ pub fn propose(hardware: &Hardware, current: &Mapping) -> Proposal {
     }
 }
 
-/// An existing entry, with any wiring the preset has and it lacks, such as a
-/// finchboard rangefinder's `xshut` in a file written before it existed (#71).
-fn with_missing_wiring(old: &Value, preset_entry: &Value) -> Value {
+/// An existing entry with the preset's wiring keys: one the preset has and the
+/// entry lacks is added, such as a finchboard rangefinder's `xshut` in a file
+/// written before it existed (#71), and one the preset lacks is removed, such as
+/// that `xshut` once the sensor is a bare breakout. Values the entry already has
+/// are kept, for `apply_hardware` to update.
+fn with_preset_wiring(old: &Value, preset_entry: &Value) -> Value {
     let mut entry = old.clone();
     if let (Some(config), Some(preset)) = (
         entry.get_mut("config").and_then(Value::as_mapping_mut),
         self::config(preset_entry),
     ) {
         for key in WIRING {
-            if let (None, Some(value)) = (config.get(*key), preset.get(*key)) {
-                config.insert(Value::from(*key), value.clone());
+            match (config.contains_key(*key), preset.get(*key)) {
+                (false, Some(value)) => {
+                    config.insert(Value::from(*key), value.clone());
+                }
+                (true, None) => {
+                    config.remove(*key);
+                }
+                _ => {}
             }
         }
     }
@@ -486,6 +495,25 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["~ tof-sensor: xshut (none) -> {chip: /dev/gpiochip5, line: 2}"]
         );
+    }
+
+    // The finchboard's sensor moved to a bare breakout: the same driver, so the
+    // entry and its tuning are kept, but not the board's XSHUT line.
+    #[test]
+    fn a_bare_rangefinder_loses_the_finchboards_xshut_line() {
+        let mut current = propose(&finchboard_on(25), &Mapping::new()).components;
+        current["tof-sensor"]["config"]["max_range"] = Value::from(150);
+        let bare = Hardware {
+            rangefinder: Some(Rangefinder::Vl53l4cd),
+            i2c_bus: Some("/dev/i2c-2".into()),
+            ..Hardware::default()
+        };
+        let proposal = propose(&bare, &current);
+        valid(&proposal);
+        let tof = &proposal.components["tof-sensor"]["config"];
+        assert!(tof.get("xshut").is_none());
+        assert_eq!(tof["max_range"], 150);
+        assert_eq!(tof["i2c_bus"], "/dev/i2c-2");
     }
 
     #[test]
