@@ -124,7 +124,7 @@ fn run(args: Args) -> anyhow::Result<i32> {
     let mut hardware = Hardware::described_by(&current);
     if !args.no_detect {
         let mut terminal = Terminal { defaults: args.yes };
-        let found = detect::detect(&mut terminal, board, args.interrupt)?;
+        let found = detect::detect(&mut terminal, board, args.interrupt, rangefinder)?;
         if let Some(b) = found.board {
             hardware.board = b;
         }

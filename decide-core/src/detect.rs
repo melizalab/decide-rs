@@ -7,7 +7,6 @@
 //! - the revised finchboard straps both to ground (JP4, JP3);
 //! - on a peckboard, line 9 is an IR emitter: turning it off breaks a beam, so the
 //!   expander's interrupt falls on the connector's line, 22-25 on gpiochip2;
-//! - a later finchboard may switch its emitters with lines 5 and 9, so both fire;
 //! - on a prototype finchboard both float, and neither fires.
 //!
 //! A finchboard's connector is found by asking for a beam to be broken.
@@ -43,21 +42,18 @@ pub enum Identity {
     Peckboard,
     /// The revised finchboard, with lines 5 and 9 strapped to ground.
     Finchboard2,
-    /// A finchboard whose emitters are switched by lines 5 and 9.
-    Finchboard3,
     /// Nothing responded: a prototype finchboard, or a peckboard whose emitters
     /// don't work; asked.
     Unresponsive,
 }
 
 /// Identifies the board from lines 5 and 9: whether both read low, and whether
-/// pulsing each low made the interrupt fall.
-pub fn identify(straps_low: bool, line_9_fires: bool, line_5_fires: bool) -> Identity {
-    match (straps_low, line_9_fires, line_5_fires) {
-        (true, _, _) => Identity::Finchboard2,
-        (false, true, true) => Identity::Finchboard3,
-        (false, true, false) => Identity::Peckboard,
-        (false, false, _) => Identity::Unresponsive,
+/// pulsing line 9 low made the interrupt fall.
+pub fn identify(straps_low: bool, line_9_fires: bool) -> Identity {
+    match (straps_low, line_9_fires) {
+        (true, _) => Identity::Finchboard2,
+        (false, true) => Identity::Peckboard,
+        (false, false) => Identity::Unresponsive,
     }
 }
 
@@ -80,12 +76,14 @@ pub trait Prompt {
     fn ask(&mut self, question: &str, default: bool) -> bool;
 }
 
-/// Finds the hardware. `board` and `interrupt` are what the user already gave;
-/// detection doesn't look for those.
+/// Finds the hardware. `board`, `interrupt` and `rangefinder` are what the user
+/// gave: detection doesn't look for those actively (no pulses, no peck, no offer to
+/// register the expander), but notes when what is connected disagrees.
 pub fn detect(
     prompt: &mut dyn Prompt,
     board: Option<Option<Board>>,
     interrupt: Option<u32>,
+    rangefinder: Option<Option<Rangefinder>>,
 ) -> anyhow::Result<Detected> {
     if let Some(pid) = running_controller() {
         anyhow::bail!(
@@ -94,39 +92,112 @@ pub fn detect(
         );
     }
     let mut found = Detected::default();
-    match find_expander(prompt) {
-        Expander::Found { address, chip } => {
+    // whether the box has a board: None if that can't be told
+    let has_board = if board == Some(None) {
+        if let Some(address) = expander_present() {
             prompt.say(&format!(
-                "PCF8575 expander at 0x{:02x} on i2c-{}: {}",
-                address,
-                CAPE_BUS,
-                chip.display()
+                "note: a PCF8575 is at 0x{:02x} on i2c-{}, but --board none leaves the board out",
+                address, CAPE_BUS
             ));
-            found.device_chip = Some(chip.display().to_string());
-            let (identified, line) = find_board(prompt, &chip, board, interrupt)?;
-            found.board = Some(Some(identified));
-            found.interrupt_offset = line;
-            // a board brings its own rangefinder, or none
-            found.rangefinder = Some(None);
         }
-        Expander::Absent => {
-            prompt.say(&format!("no board: no PCF8575 on i2c-{}", CAPE_BUS));
-            found.board = Some(None);
-            let (rangefinder, bus) = find_rangefinder(prompt);
-            found.rangefinder = rangefinder;
-            found.i2c_bus = bus;
+        Some(false)
+    } else {
+        match find_expander(prompt) {
+            Expander::Found { address, chip } => {
+                prompt.say(&format!(
+                    "PCF8575 expander at 0x{:02x} on i2c-{}: {}",
+                    address,
+                    CAPE_BUS,
+                    chip.display()
+                ));
+                found.device_chip = Some(chip.display().to_string());
+                let (identified, line) = find_board(prompt, &chip, board, interrupt)?;
+                found.board = Some(Some(identified));
+                found.interrupt_offset = line;
+                Some(true)
+            }
+            Expander::Absent => {
+                prompt.say(&format!("no board: no PCF8575 on i2c-{}", CAPE_BUS));
+                found.board = Some(None);
+                Some(false)
+            }
+            Expander::Unknown => None,
         }
-        Expander::Unknown => {}
+    };
+    match (has_board, rangefinder) {
+        // a board brings its own rangefinder, or none
+        (Some(true), _) => found.rangefinder = Some(None),
+        (Some(false), None) => {
+            let scan = scan_rangefinders();
+            match &scan.found {
+                Some((kind, bus)) => {
+                    prompt.say(&format!(
+                        "{} at 0x{:02x} on {}",
+                        rangefinder_name(*kind),
+                        rangefinder_address(*kind),
+                        bus
+                    ));
+                    found.rangefinder = Some(Some(*kind));
+                    found.i2c_bus = Some(bus.clone());
+                }
+                None if scan.readable => {
+                    prompt.say("no rangefinder on i2c-1 or i2c-2");
+                    found.rangefinder = Some(None);
+                }
+                None => {
+                    prompt.say("could not read i2c-1 or i2c-2; keeping the current rangefinder")
+                }
+            }
+        }
+        (Some(false), Some(given)) => {
+            let scan = scan_rangefinders();
+            match (given, &scan.found) {
+                (Some(kind), Some((other, _))) if *other != kind => prompt.say(&format!(
+                    "note: a {} answers, but --rangefinder adds a {}",
+                    rangefinder_name(*other),
+                    rangefinder_name(kind)
+                )),
+                (Some(kind), None) if scan.readable => {
+                    let mut note = format!(
+                        "note: nothing answers at 0x{:02x} on i2c-1 or i2c-2, but --rangefinder adds a {}",
+                        rangefinder_address(kind),
+                        rangefinder_name(kind)
+                    );
+                    if kind == Rangefinder::Vl53l4cd {
+                        note.push_str(
+                            "; a finchboard's VL53L4CD may be in shutdown (gpioset gpiochip4 2=1)",
+                        );
+                    }
+                    prompt.say(&note);
+                }
+                (None, Some((other, bus))) => prompt.say(&format!(
+                    "note: a {} answers on {}, but --rangefinder none leaves it out",
+                    rangefinder_name(*other),
+                    bus
+                )),
+                _ => {}
+            }
+        }
+        (None, _) => {}
     }
-    // /proc/asound exists wherever ALSA does; without it, don't guess
-    if Path::new("/proc/asound").exists() {
-        let card = Path::new("/proc/asound/card1").exists();
-        if !card {
-            prompt.say("no sound card 1 (hw:1): leaving out sound playback; run decide-config again after plugging in the USB sound card");
-        }
-        found.sound = Some(card);
+    // Without the USB sound card, ALSA may not be loaded at all, so /proc/asound
+    // may be missing too; either way there is no card 1 to play to.
+    let card = Path::new("/proc/asound/card1").exists();
+    if !card {
+        prompt.say("no sound card 1 (hw:1): leaving out sound playback; run decide-config again after plugging in the USB sound card");
     }
+    found.sound = Some(card);
     Ok(found)
+}
+
+/// The address of a PCF8575 on the cape's bus, registered or answering, without
+/// doing anything to it beyond a read.
+fn expander_present() -> Option<u16> {
+    let bus = format!("/dev/i2c-{}", CAPE_BUS);
+    EXPANDER_ADDRESSES.clone().find(|&a| {
+        registered_expander(a).map_or(false, |chip| connected(&chip))
+            || answers(&bus, a) == Some(true)
+    })
 }
 
 /// The pid of a running decide-core, if any.
@@ -155,7 +226,13 @@ enum Expander {
 fn find_expander(prompt: &mut dyn Prompt) -> Expander {
     for address in EXPANDER_ADDRESSES.clone() {
         if let Some(chip) = registered_expander(address) {
-            return Expander::Found { address, chip };
+            if connected(&chip) {
+                return Expander::Found { address, chip };
+            }
+            prompt.say(&format!(
+                "a PCF8575 is registered at 0x{:02x}, but doesn't answer: no board connected",
+                address
+            ));
         }
     }
     let bus = format!("/dev/i2c-{}", CAPE_BUS);
@@ -197,6 +274,15 @@ fn find_expander(prompt: &mut dyn Prompt) -> Expander {
             Expander::Unknown
         }
     }
+}
+
+/// Whether the expander behind a registered gpiochip answers: the kernel keeps a
+/// registration after the board is unplugged, and only an access finds that out.
+fn connected(chip: &Path) -> bool {
+    Chip::new(chip)
+        .map_err(anyhow::Error::from)
+        .and_then(|mut chip| read(&mut chip, BEAM_LINE))
+        .is_ok()
 }
 
 /// The gpiochip of a PCF8575 registered at `address` on the cape's bus.
@@ -242,26 +328,17 @@ fn find_board(
         Some(Some(board)) => board,
         _ => {
             let straps_low = read(&mut chip, LINE_5)? == 0 && read(&mut chip, LINE_9)? == 0;
-            let (fired_9, fired_5) = if straps_low {
-                (None, None)
+            let fired_9 = if straps_low {
+                None
             } else {
                 let watch = watch.as_mut().expect("watching while identifying");
-                let fired_9 = watch.during(
+                watch.during(
                     &mut chip,
                     |chip| pulse(chip, LINE_9),
                     Duration::from_millis(500),
-                )?;
-                let fired_5 = match fired_9 {
-                    Some(_) => watch.during(
-                        &mut chip,
-                        |chip| pulse(chip, LINE_5),
-                        Duration::from_millis(500),
-                    )?,
-                    None => None,
-                };
-                (fired_9, fired_5)
+                )?
             };
-            match identify(straps_low, fired_9.is_some(), fired_5.is_some()) {
+            match identify(straps_low, fired_9.is_some()) {
                 Identity::Finchboard2 => {
                     prompt.say("finchboard, revised (lines 5 and 9 strapped)");
                     Board::Finchboard
@@ -270,11 +347,6 @@ fn find_board(
                     prompt.say("peckboard (its IR emitters trigger the interrupt)");
                     line = line.or(fired_9);
                     Board::Peckboard
-                }
-                Identity::Finchboard3 => {
-                    prompt.say("finchboard with switched IR emitters (lines 5 and 9); there's no preset for the emitter lines yet, so using the finchboard's");
-                    line = line.or(fired_9);
-                    Board::Finchboard
                 }
                 Identity::Unresponsive => {
                     if prompt.ask("No straps and no response from IR emitters. Is this a prototype finchboard?", true) {
@@ -287,6 +359,19 @@ fn find_board(
             }
         }
     };
+    // A peckboard named with --board hasn't had its emitters pulsed yet; that
+    // finds its connector without a peck.
+    if line.is_none() && board == Board::Peckboard && given.is_some() {
+        let watch = watch.as_mut().expect("watching for the interrupt");
+        line = watch.during(
+            &mut chip,
+            |chip| pulse(chip, LINE_9),
+            Duration::from_millis(500),
+        )?;
+        if line.is_none() {
+            prompt.say("no interrupt from the IR emitters; check them");
+        }
+    }
     if line.is_none() {
         let watch = watch.as_mut().expect("watching for the interrupt");
         prompt.say(&format!(
@@ -383,31 +468,47 @@ impl InterruptWatch {
     }
 }
 
-/// Looks for a bare VL53L4CD (0x29) or VCNL4040 (0x60) on i2c-1, then i2c-2.
-fn find_rangefinder(prompt: &mut dyn Prompt) -> (Option<Option<Rangefinder>>, Option<String>) {
+fn rangefinder_name(kind: Rangefinder) -> &'static str {
+    match kind {
+        Rangefinder::Vl53l4cd => "VL53L4CD",
+        Rangefinder::Vcnl4040 => "VCNL4040",
+    }
+}
+
+fn rangefinder_address(kind: Rangefinder) -> u16 {
+    match kind {
+        Rangefinder::Vl53l4cd => 0x29,
+        Rangefinder::Vcnl4040 => 0x60,
+    }
+}
+
+/// What answers at the rangefinders' addresses on i2c-1, then i2c-2.
+struct Scan {
+    found: Option<(Rangefinder, String)>,
+    /// whether either bus could be read at all
+    readable: bool,
+}
+
+fn scan_rangefinders() -> Scan {
     let mut readable = false;
     for bus in [1, 2] {
         let path = format!("/dev/i2c-{}", bus);
-        for (address, kind, name) in [
-            (0x29, Rangefinder::Vl53l4cd, "VL53L4CD"),
-            (0x60, Rangefinder::Vcnl4040, "VCNL4040"),
-        ] {
-            match answers(&path, address) {
+        for kind in [Rangefinder::Vl53l4cd, Rangefinder::Vcnl4040] {
+            match answers(&path, rangefinder_address(kind)) {
                 Some(true) => {
-                    prompt.say(&format!("{} at 0x{:02x} on {}", name, address, path));
-                    return (Some(Some(kind)), Some(path));
+                    return Scan {
+                        found: Some((kind, path)),
+                        readable: true,
+                    }
                 }
                 Some(false) => readable = true,
                 None => {}
             }
         }
     }
-    if readable {
-        prompt.say("no rangefinder on i2c-1 or i2c-2");
-        (Some(None), None)
-    } else {
-        prompt.say("could not read i2c-1 or i2c-2; keeping the current rangefinder");
-        (None, None)
+    Scan {
+        found: None,
+        readable,
     }
 }
 
@@ -418,12 +519,10 @@ mod tests {
     #[test]
     fn boards_are_told_apart_by_lines_5_and_9() {
         // revised finchboard: strapped, nothing else matters
-        assert_eq!(identify(true, false, false), Identity::Finchboard2);
-        // peckboard: line 9 is an emitter, line 5 a cue LED
-        assert_eq!(identify(false, true, false), Identity::Peckboard);
-        // a finchboard with emitters on both
-        assert_eq!(identify(false, true, true), Identity::Finchboard3);
+        assert_eq!(identify(true, false), Identity::Finchboard2);
+        // peckboard: line 9 is an IR emitter
+        assert_eq!(identify(false, true), Identity::Peckboard);
         // a prototype finchboard, or a peckboard with dead emitters
-        assert_eq!(identify(false, false, false), Identity::Unresponsive);
+        assert_eq!(identify(false, false), Identity::Unresponsive);
     }
 }
