@@ -1,0 +1,9 @@
+# Bare VCNL4040 preset: a proximity sensor on its own, with no peckboard, on i2c-2.
+# Use with base.yml. Its ranges are in proximity counts, which rise as an object
+# comes closer.
+tof-sensor:
+  driver: Prox4040Sensor
+  config:
+    i2c_bus: /dev/i2c-2
+    min_range: 32
+    max_range: 200

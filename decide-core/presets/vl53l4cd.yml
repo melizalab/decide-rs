@@ -1,0 +1,10 @@
+# Bare VL53L4CD preset: a time-of-flight rangefinder on its own, with no peckboard,
+# on i2c-2. Use with base.yml.
+tof-sensor:
+  driver: TofSensor
+  config:
+    i2c_bus: /dev/i2c-2
+    budget: 50
+    interval: 0
+    min_range: 20
+    max_range: 180

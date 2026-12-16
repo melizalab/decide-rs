@@ -38,6 +38,7 @@ jobs:
           name="decide-core-${GITHUB_REF_NAME}-${TARGET}"
           mkdir "$name"
           cp "target/$TARGET/release/decide-core" README.md PROTOCOL.md "$name/"
+          cp -r decide-core/presets "$name/presets"
           tar czf "$name.tar.gz" "$name"
           sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
           echo "ASSET=$name.tar.gz" >> "$GITHUB_ENV"
