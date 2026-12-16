@@ -122,8 +122,7 @@ impl Component for MonoLed {
         self.task = Some(tokio::spawn(async move {
             loop {
                 if stop_requested(&mut shutdown_rx) {
-                    handle
-                        .set_value(0)
+                    retry("mono led write", || handle.set_value(0))
                         .map_err(|_e| DecideError::Component {
                             source: LedError::GpioLineSetError {
                                 line: handle.line().offset(),
@@ -140,16 +139,17 @@ impl Component for MonoLed {
                     let blinky = blink.load(Ordering::Acquire);
                     match blinky {
                         false => {
-                            handle
-                                .set_value(new_color.mono_as_value())
-                                .map_err(|_e| DecideError::Component {
-                                    source: LedError::GpioLineSetError {
-                                        line: handle.line().offset(),
-                                        value: new_color.mono_as_value(),
-                                    }
-                                    .into(),
-                                })
-                                .unwrap();
+                            retry("mono led write", || {
+                                handle.set_value(new_color.mono_as_value())
+                            })
+                            .map_err(|_e| DecideError::Component {
+                                source: LedError::GpioLineSetError {
+                                    line: handle.line().offset(),
+                                    value: new_color.mono_as_value(),
+                                }
+                                .into(),
+                            })
+                            .unwrap();
                             let new_state = Self::State {
                                 state: new_color.to_str(),
                                 blink: false,
@@ -172,16 +172,17 @@ impl Component for MonoLed {
                             while Instant::now().duration_since(timer)
                                 < Duration::from_millis(blink_dur)
                             {
-                                handle
-                                    .set_value(alt_color.mono_as_value())
-                                    .map_err(|_e: gpio_cdev::Error| DecideError::Component {
-                                        source: LedError::GpioLineSetError {
-                                            line: handle.line().offset(),
-                                            value: alt_color.mono_as_value(),
-                                        }
-                                        .into(),
-                                    })
-                                    .unwrap();
+                                retry("mono led write", || {
+                                    handle.set_value(alt_color.mono_as_value())
+                                })
+                                .map_err(|_e: gpio_cdev::Error| DecideError::Component {
+                                    source: LedError::GpioLineSetError {
+                                        line: handle.line().offset(),
+                                        value: alt_color.mono_as_value(),
+                                    }
+                                    .into(),
+                                })
+                                .unwrap();
                                 alt_color = if alt_color == new_color {
                                     LedColor::Off
                                 } else {
@@ -194,16 +195,17 @@ impl Component for MonoLed {
                                 }
                             }
 
-                            handle
-                                .set_value(LedColor::Off.mono_as_value())
-                                .map_err(|_e: gpio_cdev::Error| DecideError::Component {
-                                    source: LedError::GpioLineSetError {
-                                        line: handle.line().offset(),
-                                        value: LedColor::Off.mono_as_value(),
-                                    }
-                                    .into(),
-                                })
-                                .unwrap();
+                            retry("mono led write", || {
+                                handle.set_value(LedColor::Off.mono_as_value())
+                            })
+                            .map_err(|_e: gpio_cdev::Error| DecideError::Component {
+                                source: LedError::GpioLineSetError {
+                                    line: handle.line().offset(),
+                                    value: LedColor::Off.mono_as_value(),
+                                }
+                                .into(),
+                            })
+                            .unwrap();
 
                             blink.store(false, Ordering::Release);
                             Self::send_state(
@@ -326,15 +328,16 @@ impl Component for RGBLed {
         self.task = Some(tokio::spawn(async move {
             loop {
                 if stop_requested(&mut shutdown_rx) {
-                    handle
-                        .set_values(&LedColor::Off.as_value())
-                        .map_err(|_e| DecideError::Component {
-                            source: LedError::GpioLinesSetError {
-                                value: LedColor::Off.as_value(),
-                            }
-                            .into(),
-                        })
-                        .unwrap();
+                    retry("rgb led write", || {
+                        handle.set_values(&LedColor::Off.as_value())
+                    })
+                    .map_err(|_e| DecideError::Component {
+                        source: LedError::GpioLinesSetError {
+                            value: LedColor::Off.as_value(),
+                        }
+                        .into(),
+                    })
+                    .unwrap();
                     break;
                 };
 
@@ -345,8 +348,7 @@ impl Component for RGBLed {
                     match blinky {
                         false => {
                             tracing::debug!("changing LED state!");
-                            handle
-                                .set_values(&new_color.as_value())
+                            retry("rgb led write", || handle.set_values(&new_color.as_value()))
                                 .map_err(|_e| DecideError::Component {
                                     source: LedError::GpioLinesSetError {
                                         value: new_color.as_value(),
@@ -377,8 +379,7 @@ impl Component for RGBLed {
                             while Instant::now().duration_since(timer)
                                 < Duration::from_millis(blink_dur)
                             {
-                                handle
-                                    .set_values(&alt_color.as_value())
+                                retry("rgb led write", || handle.set_values(&alt_color.as_value()))
                                     .map_err(|_e| DecideError::Component {
                                         source: LedError::GpioLinesSetError {
                                             value: new_color.as_value(),
@@ -398,15 +399,16 @@ impl Component for RGBLed {
                                 }
                             }
 
-                            handle
-                                .set_values(&LedColor::Off.as_value())
-                                .map_err(|_e| DecideError::Component {
-                                    source: LedError::GpioLinesSetError {
-                                        value: new_color.as_value(),
-                                    }
-                                    .into(),
-                                })
-                                .unwrap();
+                            retry("rgb led write", || {
+                                handle.set_values(&LedColor::Off.as_value())
+                            })
+                            .map_err(|_e| DecideError::Component {
+                                source: LedError::GpioLinesSetError {
+                                    value: new_color.as_value(),
+                                }
+                                .into(),
+                            })
+                            .unwrap();
                             tracing::debug!("finished blinking LED!");
 
                             blink.store(false, Ordering::Release);
@@ -575,4 +577,68 @@ pub enum LedError {
     },
     #[error("could not set LED lines to value {value:?}")]
     GpioLinesSetError { value: [u8; 3] },
+}
+
+// A transfer to the PCF8575 occasionally fails while other devices share its I²C
+// bus, then works again, so failed expander operations are retried before the task
+// gives up (#74), as the rangefinder does (#48).
+const EXPANDER_ATTEMPTS: u32 = 3;
+const EXPANDER_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// Runs an expander operation, trying again up to `EXPANDER_ATTEMPTS` times in all
+/// if it fails, and returns the last error if every attempt fails. The wait between
+/// attempts blocks the thread, but only after a failure.
+fn retry<T>(
+    what: &str,
+    mut op: impl FnMut() -> Result<T, gpio_cdev::Error>,
+) -> Result<T, gpio_cdev::Error> {
+    let mut attempt = 1;
+    loop {
+        match op() {
+            Ok(value) => return Ok(value),
+            Err(e) if attempt < EXPANDER_ATTEMPTS => {
+                tracing::warn!("{what} failed (attempt {attempt} of {EXPANDER_ATTEMPTS}): {e}");
+                attempt += 1;
+                std::thread::sleep(EXPANDER_RETRY_DELAY);
+            }
+            Err(e) => {
+                tracing::error!("{what} failed {EXPANDER_ATTEMPTS} times: {e}");
+                return Err(e);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn nack() -> gpio_cdev::Error {
+        std::io::Error::from_raw_os_error(121).into()
+    }
+
+    #[test]
+    fn retry_recovers_from_failed_attempts() {
+        let mut calls = 0;
+        let result = retry("test", || {
+            calls += 1;
+            if calls < EXPANDER_ATTEMPTS {
+                Err(nack())
+            } else {
+                Ok(calls)
+            }
+        });
+        assert_eq!(result.unwrap(), EXPANDER_ATTEMPTS);
+    }
+
+    #[test]
+    fn retry_gives_up_after_the_last_attempt() {
+        let mut calls = 0;
+        let result: Result<(), _> = retry("test", || {
+            calls += 1;
+            Err(nack())
+        });
+        assert!(result.is_err());
+        assert_eq!(calls, EXPANDER_ATTEMPTS);
+    }
 }

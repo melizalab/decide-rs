@@ -148,8 +148,7 @@ impl Component for PeckboardKeys {
             // Reads the keys once, records the state, and publishes it if it changed
             // and a key is down. Returns whether all keys are up.
             let read_keys = || {
-                let values = key_handles
-                    .get_values()
+                let values = retry("peck-key read", || key_handles.get_values())
                     .map_err(|_e: gpio_cdev::Error| DecideError::Component {
                         source: PeckError::GpioLineGetError.into(),
                     })
@@ -374,8 +373,7 @@ impl Component for FinchboardKeys {
             // changed. The interrupt line also falls for the PCF8575's other inputs,
             // and for the rangefinder if JP2 is bridged (#50).
             let read_beams = || {
-                let values = beam_handles
-                    .get_values()
+                let values = retry("finchboard key read", || beam_handles.get_values())
                     .map_err(|_e: gpio_cdev::Error| DecideError::Component {
                         source: PeckError::GpioLineGetError.into(),
                     })
@@ -550,9 +548,68 @@ pub enum PeckError {
     GpioAsyncLineError { line: u32 },
 }
 
+// A transfer to the PCF8575 occasionally fails while other devices share its I²C
+// bus, then works again, so failed expander operations are retried before the task
+// gives up (#74), as the rangefinder does (#48).
+const EXPANDER_ATTEMPTS: u32 = 3;
+const EXPANDER_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// Runs an expander operation, trying again up to `EXPANDER_ATTEMPTS` times in all
+/// if it fails, and returns the last error if every attempt fails. The wait between
+/// attempts blocks the thread, but only after a failure.
+fn retry<T>(
+    what: &str,
+    mut op: impl FnMut() -> Result<T, gpio_cdev::Error>,
+) -> Result<T, gpio_cdev::Error> {
+    let mut attempt = 1;
+    loop {
+        match op() {
+            Ok(value) => return Ok(value),
+            Err(e) if attempt < EXPANDER_ATTEMPTS => {
+                tracing::warn!("{what} failed (attempt {attempt} of {EXPANDER_ATTEMPTS}): {e}");
+                attempt += 1;
+                std::thread::sleep(EXPANDER_RETRY_DELAY);
+            }
+            Err(e) => {
+                tracing::error!("{what} failed {EXPANDER_ATTEMPTS} times: {e}");
+                return Err(e);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn nack() -> gpio_cdev::Error {
+        std::io::Error::from_raw_os_error(121).into()
+    }
+
+    #[test]
+    fn retry_recovers_from_failed_attempts() {
+        let mut calls = 0;
+        let result = retry("test", || {
+            calls += 1;
+            if calls < EXPANDER_ATTEMPTS {
+                Err(nack())
+            } else {
+                Ok(calls)
+            }
+        });
+        assert_eq!(result.unwrap(), EXPANDER_ATTEMPTS);
+    }
+
+    #[test]
+    fn retry_gives_up_after_the_last_attempt() {
+        let mut calls = 0;
+        let result: Result<(), _> = retry("test", || {
+            calls += 1;
+            Err(nack())
+        });
+        assert!(result.is_err());
+        assert_eq!(calls, EXPANDER_ATTEMPTS);
+    }
 
     fn keys(left: bool, center: bool, right: bool) -> proto::KeyState {
         proto::KeyState {
