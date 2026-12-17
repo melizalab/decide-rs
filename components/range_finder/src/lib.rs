@@ -547,10 +547,11 @@ async fn stop_task(sensor: &str, polling: &AtomicU32, mut task: JoinHandle<()>) 
 }
 
 /// Requests the XSHUT line as an output, high if the sensor is enabled and low to
-/// hold it in shutdown.
+/// hold it in shutdown. An `active_low` line is inverted by the kernel, so values
+/// set on the handle are always the XSHUT pin's.
 fn request_xshut(xshut: &GpioLine, enabled: bool) -> Result<LineHandle, gpio_cdev::Error> {
     Chip::new(&xshut.chip)?.get_line(xshut.line)?.request(
-        LineRequestFlags::OUTPUT,
+        xshut.flags(),
         enabled as u8,
         "decide-rs vl53l4cd xshut",
     )
@@ -594,7 +595,8 @@ pub struct TofConfig {
     /// while low (#71). The controller sets it high at startup and low when it
     /// stops, so the sensor doesn't show in i2cdetect after that until the line is
     /// set high again. On a finchboard it is the expander's line 2; leave it out
-    /// for a breakout, which pulls XSHUT high itself.
+    /// for a breakout, which pulls XSHUT high itself. Set `active_low` if the line
+    /// drives XSHUT through an inverter.
     #[serde(default)]
     xshut: Option<GpioLine>,
     /// Whether the sensor is used. If false, the controller skips its setup and
@@ -612,6 +614,21 @@ pub struct GpioLine {
     chip: String,
     /// The line's offset on the chip.
     line: u32,
+    /// Whether the line is inverted on its way to the pin it drives, e.g. by a
+    /// transistor, so the line is low when the pin is high. Defaults to false.
+    #[serde(default)]
+    active_low: bool,
+}
+
+impl GpioLine {
+    /// The request flags for driving the line as an output.
+    fn flags(&self) -> LineRequestFlags {
+        if self.active_low {
+            LineRequestFlags::OUTPUT | LineRequestFlags::ACTIVE_LOW
+        } else {
+            LineRequestFlags::OUTPUT
+        }
+    }
 }
 
 /// Configuration for the VCNL4040 (`Prox4040Sensor`).
@@ -884,6 +901,21 @@ max_range: 180
         let xshut = tof.xshut.unwrap();
         assert_eq!(xshut.chip, "/dev/gpiochip4");
         assert_eq!(xshut.line, 2);
+        assert!(!xshut.active_low);
+        assert_eq!(xshut.flags().bits(), LineRequestFlags::OUTPUT.bits());
+    }
+
+    // A board that drives XSHUT through an inverter, so the sensor stays in shutdown
+    // until the controller starts it.
+    #[test]
+    fn xshut_can_be_active_low() {
+        let tof: TofConfig = config(&format!(
+            "{VL53L4CD_CONFIG}xshut: {{chip: /dev/gpiochip4, line: 2, active_low: true}}\n"
+        ));
+        assert_eq!(
+            tof.xshut.unwrap().flags().bits(),
+            (LineRequestFlags::OUTPUT | LineRequestFlags::ACTIVE_LOW).bits()
+        );
     }
 
     // A disabled sensor never starts polling, whatever `polling` says, and a client
