@@ -87,15 +87,17 @@ impl Component for GpioSwitch {
                         EventType::FallingEdge => continue,
                     },
                     None => {
-                        tracing::error!("lever gpio interrupted - no event?");
-                        continue;
+                        tracing::error!("{STREAM_ENDED}");
+                        return;
                     }
                 }
-                let mut debounce = false;
-                while !debounce {
+                loop {
                     tokio::select! {
-                        _ = interrupt.next() => {}
-                        _ = tokio::time::sleep(Duration::from_micros(20)) => {debounce=true}
+                        event = interrupt.next() => if event.is_none() {
+                            tracing::error!("{STREAM_ENDED}");
+                            return;
+                        },
+                        _ = tokio::time::sleep(Duration::from_micros(20)) => break,
                     }
                 }
             }
@@ -132,6 +134,12 @@ impl Component for GpioSwitch {
         }
     }
 }
+
+// The interrupt line's event stream ends only if its file descriptor closes. The
+// switch can't be read after that, so its task logs it once and ends, like any
+// other failure, instead of looping on the ended stream (#78).
+const STREAM_ENDED: &str =
+    "lever interrupt line's event stream ended; the switch is no longer read";
 
 #[derive(Error, Debug)]
 pub enum SwitchError {
