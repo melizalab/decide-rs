@@ -41,6 +41,7 @@ use tracing::instrument;
 
 mod components;
 pub mod detect;
+pub mod panics;
 pub mod presets;
 pub mod setup;
 use components::ComponentKind;

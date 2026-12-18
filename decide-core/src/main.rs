@@ -72,6 +72,9 @@ async fn main() -> anyhow::Result<()> {
         // enable everything
         // sets this to be the default, global collector for this application.
         .init();
+    // A component's task that panics has stopped working: log it like any other
+    // error (#77).
+    decide_core::panics::log_panics();
 
     let shutdown = CancellationToken::new();
     let sigint = signal(SignalKind::interrupt()).context("could not handle SIGINT")?;
