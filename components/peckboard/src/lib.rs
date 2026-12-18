@@ -1,8 +1,9 @@
 use async_trait::async_trait;
 use decide_protocol::{error::DecideError, Component, StateSender};
-use futures::stream::StreamExt;
+use futures::stream::{Stream, StreamExt};
 use gpio_cdev::{
-    AsyncLineEventHandle, Chip, EventRequestFlags, EventType, LineRequestFlags, MultiLineHandle,
+    AsyncLineEventHandle, Chip, EventRequestFlags, EventType, LineEvent, LineRequestFlags,
+    MultiLineHandle,
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -189,8 +190,8 @@ impl Component for PeckboardKeys {
                         }
                     }
                     None => {
-                        tracing::error!("peck-key interrupted - no event?");
-                        continue 'poll;
+                        tracing::error!("{PECK_STREAM_ENDED}");
+                        return;
                     }
                 };
                 // Let the line settle. Edges in this window aren't read as they come.
@@ -201,17 +202,10 @@ impl Component for PeckboardKeys {
                 // isn't published, the next peck with it (#61). A rising edge needs no
                 // read: it comes from the read itself, or from the keys returning to
                 // their last-read state.
-                let mut missed_change = false;
-                loop {
-                    tokio::select! {
-                        event = interrupt.next() => {
-                            if let Some(Ok(event)) = event {
-                                missed_change |= event.event_type() == EventType::FallingEdge;
-                            }
-                        }
-                        _ = tokio::time::sleep(DEBOUNCE) => break,
-                    }
-                }
+                let Some(missed_change) = settle(&mut interrupt).await else {
+                    tracing::error!("{PECK_STREAM_ENDED}");
+                    return;
+                };
                 if missed_change {
                     tracing::trace!("peck-key interrupt fell while settling; reading again");
                     read_keys();
@@ -403,7 +397,8 @@ impl Component for FinchboardKeys {
                         EventType::FallingEdge => read_beams(),
                     },
                     None => {
-                        tracing::warn!("empty event from finchboard interrupt!?")
+                        tracing::error!("{FINCH_STREAM_ENDED}");
+                        return;
                     }
                 };
                 // Let the line settle. Edges in this window aren't read as they come,
@@ -413,17 +408,10 @@ impl Component for FinchboardKeys {
                 // PCF8575 holds ~INT low until the port is read again (or the input
                 // changes back), so no further edge would come: read once more after
                 // the window, or the change is lost and the key looks stuck.
-                let mut missed_change = false;
-                loop {
-                    tokio::select! {
-                        event = interrupt.next() => {
-                            if let Some(Ok(event)) = event {
-                                missed_change |= event.event_type() == EventType::FallingEdge;
-                            }
-                        }
-                        _ = tokio::time::sleep(DEBOUNCE) => break,
-                    }
-                }
+                let Some(missed_change) = settle(&mut interrupt).await else {
+                    tracing::error!("{FINCH_STREAM_ENDED}");
+                    return;
+                };
                 if missed_change {
                     tracing::trace!("finchboard interrupt fell while settling; reading again");
                     read_beams();
@@ -467,6 +455,34 @@ impl Component for FinchboardKeys {
 /// How long the keys wait for the interrupt line to settle after a read.
 /// Tokio's timer rounds this up to its 1 ms resolution.
 const DEBOUNCE: Duration = Duration::from_micros(20);
+
+// An interrupt line's event stream ends only if its file descriptor closes. The
+// keys can't be read after that, so their task logs it once and ends, like any
+// other failure, instead of looping on the ended stream (#78).
+const PECK_STREAM_ENDED: &str =
+    "peck-key interrupt line's event stream ended; the keys are no longer read";
+const FINCH_STREAM_ENDED: &str =
+    "finchboard interrupt line's event stream ended; the keys are no longer read";
+
+/// Waits for the interrupt line to settle: until `DEBOUNCE` passes with no edge.
+/// Returns whether the line fell meanwhile, meaning an input changed since the last
+/// read, or `None` if the event stream ended.
+async fn settle<S>(interrupt: &mut S) -> Option<bool>
+where
+    S: Stream<Item = Result<LineEvent, gpio_cdev::Error>> + Unpin,
+{
+    let mut missed_change = false;
+    loop {
+        tokio::select! {
+            event = interrupt.next() => match event {
+                Some(Ok(event)) => missed_change |= event.event_type() == EventType::FallingEdge,
+                Some(Err(_)) => {}
+                None => return None,
+            },
+            _ = tokio::time::sleep(DEBOUNCE) => return Some(missed_change),
+        }
+    }
+}
 
 /// The finchboard keys' state from the beam-break lines of each side: a side is
 /// pecked if any of its beams is broken (the beams are redundant).
@@ -581,6 +597,21 @@ fn retry<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Before #78, an ended stream kept the settling loop spinning.
+    #[tokio::test]
+    async fn settling_stops_when_the_event_stream_ends() {
+        let mut ended = futures::stream::empty::<Result<LineEvent, gpio_cdev::Error>>();
+        let settled = tokio::time::timeout(Duration::from_secs(1), settle(&mut ended)).await;
+        assert_eq!(settled.expect("settling did not stop"), None);
+    }
+
+    #[tokio::test]
+    async fn settling_waits_out_a_quiet_line() {
+        let mut quiet = futures::stream::pending::<Result<LineEvent, gpio_cdev::Error>>();
+        let settled = tokio::time::timeout(Duration::from_secs(1), settle(&mut quiet)).await;
+        assert_eq!(settled.expect("settling did not stop"), Some(false));
+    }
 
     fn nack() -> gpio_cdev::Error {
         std::io::Error::from_raw_os_error(121).into()
